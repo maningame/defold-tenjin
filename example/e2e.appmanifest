@@ -1,0 +1,5 @@
+# Test builds only (test/e2e.sh): the tenjin module on desktop over a stand-in SDK that logs its calls
+platforms:
+  x86_64-linux:
+    context:
+      defines: ["TENJIN_FAKE_SDK"]

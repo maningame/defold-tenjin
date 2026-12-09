@@ -1,0 +1,11 @@
+{
+  "platform": "ios",
+  "minVersion": "12.0",
+  "packages": [
+    {
+      "url": "https://github.com/tenjin/tenjin-ios-sdk.git",
+      "version": "1.21.0",
+      "products": ["TenjinSDK"]
+    }
+  ]
+}

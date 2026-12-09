@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.maningame.tenjin">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="com.google.android.gms.permission.AD_ID" />
+
+    <application>
+        <!-- Also set from code before every connect: see TenjinBridge.create -->
+        <meta-data android:name="TENJIN_APP_STORE" android:value="{{tenjin.app_store}}" />
+    </application>
+</manifest>

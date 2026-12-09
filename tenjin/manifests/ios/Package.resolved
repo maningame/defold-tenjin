@@ -1,0 +1,14 @@
+{
+  "pins" : [
+    {
+      "identity" : "tenjin-ios-sdk",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/tenjin/tenjin-ios-sdk.git",
+      "state" : {
+        "revision" : "8c240270c3155ceb8e326545914fcf66d78d0914",
+        "version" : "1.21.0"
+      }
+    }
+  ],
+  "version" : 2
+}

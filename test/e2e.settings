@@ -1,0 +1,2 @@
+[native_extension]
+app_manifest = /example/e2e.appmanifest

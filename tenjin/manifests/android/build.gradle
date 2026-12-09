@@ -1,0 +1,11 @@
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'com.tenjin:android-sdk:2.1.0'
+    // The SDK finds these by reflection: without them sessions go out with no device ids.
+    // ads-identifier 18.3.0 needs minSdk 23, 18.2.0 works from 21 and adds the AD_ID permission
+    implementation 'com.google.android.gms:play-services-ads-identifier:18.2.0'
+    implementation 'com.google.android.gms:play-services-appset:16.1.0'
+}

@@ -1,0 +1,189 @@
+-- Every tenjin call on one screen. The module exists on Android and iOS only; put your SDK key into the [tenjin]
+-- section of game.project. The screen shows the ids (the advertising id is what Tenjin's test devices page asks
+-- for) and the S2S queue; a click sends an event.
+--
+-- End-to-end run on desktop against tools/mock_s2s.js (test/e2e.sh), with the stand-in SDK of
+-- example/e2e.appmanifest:
+--   <engine> --config=test.e2e=<step> --config=tenjin.test_url=http://127.0.0.1:<port>/v0/purchase
+-- Steps: send, offline, resend, unknown, hang, resend_unknown. Exit code 0 means the step passed.
+
+local function finish(self, ok, message)
+	print((ok and "E2E OK " or "E2E FAIL ") .. self.step .. ": " .. message)
+	sys.exit(ok and 0 or 1)
+end
+
+local function count(self, event, field, value)
+	local n = 0
+
+	for _, item in ipairs(self.events) do
+		if item.event == event and (not field or item.data[field] == value) then
+			n = n + 1
+		end
+	end
+
+	return n
+end
+
+local function purchase_s2s(self, suffix)
+	local id, err = tenjin.purchase_s2s({ product_id = "gold_" .. suffix, currency = "rub", price = 99, quantity = 1 })
+
+	if not id then
+		finish(self, false, "purchase_s2s refused: " .. tostring(err))
+	end
+end
+
+local E2E = {
+	send = {
+		start = function(self)
+			tenjin.event("example_open")
+			tenjin.event("levelup", 3)
+			tenjin.purchase({ product_id = "gold_store", currency = "usd", price = 0.99,
+				receipt = "{\"orderId\":\"GPA.1\"}", signature = "c2ln" })
+			purchase_s2s(self, "send_1")
+			purchase_s2s(self, "send_2")
+		end,
+		check = function(self, state)
+			if state.total == 0 and count(self, "s2s_result", "outcome", "accepted") == 2 then
+				return true, "2 purchases accepted"
+			end
+		end,
+	},
+	-- The server is down: nothing reaches it, the purchase stays pending on disk
+	offline = {
+		start = function(self)
+			purchase_s2s(self, "offline")
+		end,
+		check = function(self, state)
+			if count(self, "s2s_result", "outcome", "retry") >= 1 and state.pending == 1 then
+				return true, "pending after no connection"
+			end
+		end,
+	},
+	resend = {
+		check = function(self, state)
+			if state.total == 0 and count(self, "s2s_result", "outcome", "accepted") == 1 then
+				return true, "the saved purchase delivered"
+			end
+		end,
+	},
+	-- 500: Tenjin may have it, so the purchase is unknown and waits for the next launch
+	unknown = {
+		start = function(self)
+			purchase_s2s(self, "unknown")
+		end,
+		check = function(self, state)
+			if count(self, "s2s_result", "outcome", "unknown") == 1 and state.unknown == 1 then
+				return true, "unknown after 500"
+			end
+		end,
+	},
+	-- The server reads the request and never answers: written to the socket, so unknown
+	hang = {
+		start = function(self)
+			purchase_s2s(self, "hang")
+		end,
+		check = function(self, state)
+			for _, item in ipairs(self.events) do
+				if item.event == "s2s_result" and item.data.outcome == "unknown" and item.data.sent and item.data.status == 0 then
+					return true, "unknown after no answer"
+				end
+			end
+		end,
+		timeout = 40,
+	},
+	-- The unknown purchase of the step before gets its one resend at this launch
+	resend_unknown = {
+		check = function(self, state)
+			if state.total == 0 and count(self, "s2s_resend") == 1 and count(self, "s2s_result", "outcome", "accepted") == 1 then
+				return true, "the unknown purchase resent once"
+			end
+		end,
+	},
+}
+
+function init(self)
+	msg.post(".", "acquire_input_focus")
+	self.step = sys.get_config_string("test.e2e", "")
+	self.time = 0
+	self.events = {}
+	self.lines = {}
+
+	if not tenjin then
+		self.lines = { "tenjin exists on Android and iOS only" }
+
+		if self.step ~= "" then
+			finish(self, false, "no tenjin module: build with example/e2e.appmanifest")
+		end
+
+		return
+	end
+
+	tenjin.set_listener(function(_, event, data)
+		table.insert(self.events, { event = event, data = data })
+		print("tenjin", event, data.id or data.queue or "", data.outcome or data.reason or "")
+	end)
+
+	tenjin.set_customer_user_id("e2e-user")
+	tenjin.init({ consent = true })
+
+	if self.step ~= "" then
+		local step = E2E[self.step]
+
+		if not step then
+			finish(self, false, "unknown step")
+		end
+
+		if step.start then
+			step.start(self)
+		end
+	end
+end
+
+function update(self, dt)
+	if not tenjin then
+		msg.post("@render:", "draw_debug_text", { text = self.lines[1], position = vmath.vector3(20, 600, 0), color = vmath.vector4(1, 1, 1, 1) })
+		return
+	end
+
+	local state = tenjin.get_s2s_state()
+
+	if self.step ~= "" then
+		local step = E2E[self.step]
+		self.time = self.time + dt
+		local done, message = step.check(self, state)
+
+		if done then
+			finish(self, true, message)
+		elseif self.time > (step.timeout or 20) then
+			finish(self, false, string.format("timeout: total %d, pending %d, unknown %d", state.total, state.pending, state.unknown))
+		end
+
+		return
+	end
+
+	local lines = {
+		"Tenjin   click: tenjin.event(\"click\")",
+		"",
+		"installation id   " .. tenjin.get_installation_id(),
+		"advertising id    " .. tenjin.get_advertising_id(),
+		"",
+		string.format("S2S queue: %d (pending %d, unknown %d)%s%s", state.total, state.pending, state.unknown,
+			state.sending and ", sending" or "", state.paused and ", stopped" or ""),
+		"",
+	}
+
+	for i = math.max(1, #self.events - 8), #self.events do
+		local item = self.events[i]
+		table.insert(lines, item.event .. " " .. tostring(item.data.product_id or item.data.queue or "") .. " " .. tostring(item.data.outcome or item.data.reason or ""))
+	end
+
+	for i, line in ipairs(lines) do
+		msg.post("@render:", "draw_debug_text", { text = line, position = vmath.vector3(20, 620 - i * 22, 0), color = vmath.vector4(1, 1, 1, 1) })
+	end
+end
+
+function on_input(self, action_id, action)
+	if tenjin and action_id == hash("touch") and action.pressed then
+		tenjin.event("click")
+	end
+end

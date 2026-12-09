@@ -1,0 +1,146 @@
+- name: tenjin
+  type: table
+  desc: "Tenjin SDK (maningame/defold-tenjin): installs, sessions, events and purchases. The module exists on Android and iOS only, check it with `if tenjin then`. Calls before tenjin.init wait and go after it. Settings: the [tenjin] section of game.project (sdk_key, app_store, cache_events)."
+  members:
+
+  - name: init
+    type: function
+    desc: "Starts the SDK: applies the customer user id and Google DMA values set earlier, the consent, connects and sends the calls made before init. After that the extension connects again on every app activation, as the SDK requires. Calling it again (after sys.reboot) applies the consent and connects again."
+    parameters:
+    - name: options
+      type: table
+      desc: "consent (required): true (opt in), false (opt out) or \"cmp\" (read the IAB TCF consent a consent platform stored on the device)."
+    return:
+    - name: started
+      type: boolean
+      desc: "false when the SDK could not be created (logged)."
+    examples:
+    - desc: |-
+        ```lua
+        if tenjin then
+            tenjin.set_customer_user_id(player_id)
+            tenjin.init({ consent = true })
+        end
+        ```
+
+  - name: set_consent
+    type: function
+    desc: "Changes the consent after init. Before init the consent passed to init wins."
+    parameters:
+    - name: consent
+      type: boolean|string
+      desc: "true, false or \"cmp\"."
+
+  - name: set_google_dma
+    type: function
+    desc: "Google Digital Markets Act consent for players in the EEA. Kept and applied at init when called before it."
+    parameters:
+    - name: ad_personalization
+      type: boolean
+    - name: ad_user_data
+      type: boolean
+
+  - name: set_customer_user_id
+    type: function
+    desc: "Your own user id: it goes with every event to Tenjin and is the default customer_user_id of S2S purchases."
+    parameters:
+    - name: id
+      type: string
+      desc: "At most 255 bytes; numbers are converted."
+
+  - name: event
+    type: function
+    desc: "A custom event."
+    parameters:
+    - name: name
+      type: string
+      desc: "1-255 bytes."
+    - name: value
+      type: number
+      optional: true
+      desc: "Integer from -2^31 to 2^31-1."
+    examples:
+    - desc: |-
+        ```lua
+        tenjin.event("tutorial_complete")
+        tenjin.event("levelup", 5)
+        ```
+
+  - name: purchase
+    type: function
+    desc: "A purchase through the store (Google Play, App Store) that Tenjin verifies with the store receipt. Without the receipt it is reported unverified and shows in the dashboard only when Tenjin accepts unvalidated purchases."
+    parameters:
+    - name: purchase
+      type: table
+      desc: "product_id (string, required). currency (string, three letters, required). price (number, unit price, required). quantity (integer, default 1). receipt (string): Android purchase data (original_json of extension-iap), iOS app receipt (receipt of extension-iap, raw bytes or base64). signature (string, Android). transaction_id (string, iOS: trans_ident)."
+    examples:
+    - desc: |-
+        ```lua
+        -- t is the transaction from extension-iap
+        tenjin.purchase({ product_id = t.ident, currency = "USD", price = 0.99,
+            receipt = t.original_json, signature = t.signature })   -- Android
+        tenjin.purchase({ product_id = t.ident, currency = "USD", price = 0.99,
+            receipt = t.receipt, transaction_id = t.trans_ident })  -- iOS
+        ```
+
+  - name: purchase_s2s
+    type: function
+    desc: "A purchase that bypasses the store (RuStore Pay, a web shop), sent straight to Tenjin's S2S endpoint. It is written to a file before the call returns and sent from a queue that never sends a purchase twice on its own: Tenjin has no idempotency key, a repeated request doubles the revenue. Watch it with tenjin.set_listener."
+    parameters:
+    - name: purchase
+      type: table
+      desc: "product_id, currency, price, quantity as in tenjin.purchase; customer_user_id (string, default: the current one)."
+    return:
+    - name: id
+      type: string|nil
+      desc: "Purchase id on this device; nil when the queue is full."
+    - name: error
+      type: string|nil
+    examples:
+    - desc: |-
+        ```lua
+        local id, err = tenjin.purchase_s2s({ product_id = "gold_1", currency = "RUB", price = 99 })
+        ```
+
+  - name: set_listener
+    type: function
+    desc: "Receives the S2S events: s2s_queued, s2s_restored, s2s_resend, s2s_expired, s2s_postponed, s2s_send, s2s_result, s2s_error (fields in SPEC.md of the repository). Events before the first listener are kept, at most 100."
+    parameters:
+    - name: listener
+      type: function|nil
+      parameters:
+      - name: self
+        type: object
+      - name: event
+        type: string
+      - name: data
+        type: table
+
+  - name: get_installation_id
+    type: function
+    desc: "The analytics installation id of the SDK, \"\" before init."
+    return:
+    - name: id
+      type: string
+
+  - name: get_advertising_id
+    type: function
+    desc: "Android: the advertising id (GAID), fetched in the background after init, \"\" until then; this is what Tenjin's test devices page asks for. iOS: \"\"."
+    return:
+    - name: id
+      type: string
+
+  - name: get_s2s_state
+    type: function
+    desc: "The S2S queue: total, pending (safe to send), unknown (sent without an answer), sending, paused (stopped by a 401/403/404 until the next launch or flush_s2s)."
+    return:
+    - name: state
+      type: table
+
+  - name: flush_s2s
+    type: function
+    desc: "Tries the S2S queue now and lifts a stop. With force, unknown purchases are sent too, each once per call: only after checking Tenjin's raw data, since one may already be recorded."
+    parameters:
+    - name: force
+      type: boolean
+      optional: true
