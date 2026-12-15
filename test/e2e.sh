@@ -5,14 +5,14 @@
 #
 #   test/e2e.sh
 #
-# Needs java, javac, node, curl, g++, lua5.1. BOB is bob.jar 1.14.1. Temporary files go to WORK.
+# Needs java, javac, node, curl, g++, lua5.1. BOB is bob.jar 1.14.2. Temporary files go to WORK.
 
 set -eo pipefail
 
 cd "$(dirname "$0")/.."
 
 export WORK=${WORK:-/var/tmp/tenjin-test}
-BOB=${BOB:-$HOME/.cache/defold-cli/bob/1.14.1/bob.jar}
+BOB=${BOB:-$HOME/.cache/defold-cli/bob/1.14.2/bob.jar}
 BUILD_SERVER=${BUILD_SERVER:-https://build.defold.com}
 # bob keeps its temporary files apart: two bobs sharing /tmp have lost each other's downloads
 BOB_TMP=$WORK/bob-tmp
