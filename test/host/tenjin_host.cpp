@@ -12,7 +12,12 @@
 
 #include "../../tenjin/src/platform.h"
 
+#if defined(TENJIN_HOST_LEGACY)
 extern HostExtension g_HostExtension;
+#else
+extern HostExtensionDecl g_HostExtensionDecl;
+static HostExtension g_HostExtension;
+#endif
 
 static uint64_t g_Monotonic = 1000ull * 1000000ull;
 static uint64_t g_Wall = 1765000000ull * 1000000ull;
@@ -235,6 +240,11 @@ static int Launch(lua_State* L)
     if (g_Launched)
         return luaL_error(L, "already launched");
 
+#if !defined(TENJIN_HOST_LEGACY)
+    g_HostExtension = HostExtension();
+    if (g_HostExtensionDecl.register_fn(&g_HostExtension) != dmExtension::RESULT_OK)
+        return luaL_error(L, "register failed");
+#endif
     dmExtension::AppParams app;
     app.m_ConfigFile = 0;
     g_HostExtension.app_initialize(&app);
@@ -255,6 +265,10 @@ static int Quit(lua_State* L)
     dmExtension::AppParams app;
     app.m_ConfigFile = 0;
     g_HostExtension.app_finalize(&app);
+#if !defined(TENJIN_HOST_LEGACY)
+    if (g_HostExtensionDecl.unregister_fn)
+        g_HostExtensionDecl.unregister_fn(&g_HostExtension);
+#endif
     g_Launched = false;
     g_Created = false;
     g_Sent.clear();
@@ -289,10 +303,14 @@ static int AdvanceClock(lua_State* L)
     return 0;
 }
 
-// mock.event("activate" | "deactivate" | "iconify")
+// mock.event("activate" | "deactivate" | "iconify" | "deiconify" | "resize" | "started" | "deleting"): the engine
+// event of 1.14.2, or what 1.14.1 sent for it (TENJIN_HOST_LEGACY), nothing when it had none
 static int Event(lua_State* L)
 {
     const char* name = luaL_checkstring(L, 1);
+    dmExtension::Params params = Params();
+
+#if defined(TENJIN_HOST_LEGACY)
     dmExtension::Event event;
 
     if (strcmp(name, "deactivate") == 0)
@@ -301,11 +319,50 @@ static int Event(lua_State* L)
         event.m_Event = dmExtension::EVENT_ID_ACTIVATEAPP;
     else if (strcmp(name, "iconify") == 0)
         event.m_Event = dmExtension::EVENT_ID_ICONIFYAPP;
+    else if (strcmp(name, "deiconify") == 0)
+        event.m_Event = dmExtension::EVENT_ID_DEICONIFYAPP;
+    else if (strcmp(name, "started") == 0)
+        event.m_Event = dmExtension::EVENT_ID_ENGINE_INITIALIZED;
+    else if (strcmp(name, "deleting") == 0)
+        event.m_Event = dmExtension::EVENT_ID_ENGINE_DELETE;
+    else if (strcmp(name, "resize") == 0)
+        return 0;
     else
         return luaL_error(L, "unknown event %s", name);
 
-    dmExtension::Params params = Params();
     g_HostExtension.on_event(&params, &event);
+#else
+    bool started = strcmp(name, "started") == 0;
+
+    if (started || strcmp(name, "deleting") == 0)
+    {
+        dmEngine::StateEvent event;
+        event.m_State = started ? dmEngine::STATE_INITIALIZED : dmEngine::STATE_DELETE_BEGIN;
+        g_HostExtension.on_event(&params, dmEngine::EVENT_STATE, &event, sizeof(event));
+        return 0;
+    }
+
+    dmEngine::WindowEvent event = dmEngine::WindowEvent();
+
+    if (strcmp(name, "deactivate") == 0)
+        event.m_Type = dmEngine::WINDOW_EVENT_FOCUS_LOST;
+    else if (strcmp(name, "activate") == 0)
+        event.m_Type = dmEngine::WINDOW_EVENT_FOCUS_GAINED;
+    else if (strcmp(name, "iconify") == 0)
+        event.m_Type = dmEngine::WINDOW_EVENT_MINIMIZED;
+    else if (strcmp(name, "deiconify") == 0)
+        event.m_Type = dmEngine::WINDOW_EVENT_RESTORED;
+    else if (strcmp(name, "resize") == 0)
+    {
+        event.m_Type = dmEngine::WINDOW_EVENT_RESIZED;
+        event.m_Data.m_Resized.m_Width = 1080;
+        event.m_Data.m_Resized.m_Height = 1920;
+    }
+    else
+        return luaL_error(L, "unknown event %s", name);
+
+    g_HostExtension.on_event(&params, dmEngine::EVENT_WINDOW, &event, sizeof(event));
+#endif
     return 0;
 }
 

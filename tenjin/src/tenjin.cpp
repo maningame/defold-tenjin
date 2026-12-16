@@ -16,6 +16,12 @@
 #include <dmsdk/sdk.h>
 #endif
 
+// Defold 1.14.2 declares extensions through a register callback and sends generic engine events; 1.14.1 has
+// neither, and 1.14.2 warns about the legacy event callback. DM_DECLARE_EXTENSION_3 tells them apart.
+#if defined(DM_DECLARE_EXTENSION_3)
+#define TENJIN_ENGINE_EVENTS
+#endif
+
 #include "platform.h"
 
 #if defined(TENJIN_SUPPORTED)
@@ -23,6 +29,9 @@
 #if !defined(TENJIN_HOST)
 #include <dmsdk/dlib/log.h>
 #include <dmsdk/dlib/time.h>
+#if defined(TENJIN_ENGINE_EVENTS)
+#include <dmsdk/engine/engine_event_gen.hpp>
+#endif
 #endif
 
 #include <assert.h>
@@ -38,7 +47,7 @@
 namespace dmTenjin
 {
 
-static const char* VERSION = "1.0.0";
+static const char* VERSION = "1.0.1";
 static const char* S2S_URL = "https://track.tenjin.com/v0/purchase";
 static const size_t MAX_BUFFERED_CALLS = 100;
 static const size_t MAX_KEPT_REPORTS = 100;
@@ -859,23 +868,44 @@ static dmExtension::Result UpdateTenjin(dmExtension::Params* params)
     return dmExtension::RESULT_OK;
 }
 
-static void OnEventTenjin(dmExtension::Params* params, const dmExtension::Event* event)
+// activated: the app is in front again; backgrounded: it lost focus or was minimized
+static void OnAppEvent(bool activated, bool backgrounded)
 {
-    (void)params;
     dmTenjin::Context* c = dmTenjin::g_Context;
 
-    int id = (int)event->m_Event;
-
     // The SDK wants connect on every resume, not only at launch; it skips repeats within 30 s itself
-    if (id == (int)dmExtension::EVENT_ID_ACTIVATEAPP && c->initialized)
+    if (activated && c->initialized)
     {
         dmTenjin::BridgeConnect();
         c->queue.Wake(dmTenjin::Now());
     }
 
-    if (id == (int)dmExtension::EVENT_ID_ICONIFYAPP || id == (int)dmExtension::EVENT_ID_DEACTIVATEAPP)
+    if (backgrounded)
         dmTenjin::Pump();
 }
+
+#if defined(TENJIN_ENGINE_EVENTS)
+// Focus gained, focus lost and minimized are what 1.14.1 called ACTIVATEAPP, DEACTIVATEAPP and ICONIFYAPP
+static void OnEventTenjin(dmExtension::Params* params, dmhash_t event_id, const void* data, uint32_t data_size)
+{
+    (void)params;
+
+    if (event_id != dmEngine::EVENT_WINDOW || !data || data_size != sizeof(dmEngine::WindowEvent))
+        return;
+
+    dmEngine::WindowEventType type = ((const dmEngine::WindowEvent*)data)->m_Type;
+    OnAppEvent(type == dmEngine::WINDOW_EVENT_FOCUS_GAINED,
+               type == dmEngine::WINDOW_EVENT_FOCUS_LOST || type == dmEngine::WINDOW_EVENT_MINIMIZED);
+}
+#else
+static void OnEventTenjin(dmExtension::Params* params, const dmExtension::Event* event)
+{
+    (void)params;
+    int id = (int)event->m_Event;
+    OnAppEvent(id == (int)dmExtension::EVENT_ID_ACTIVATEAPP,
+               id == (int)dmExtension::EVENT_ID_ICONIFYAPP || id == (int)dmExtension::EVENT_ID_DEACTIVATEAPP);
+}
+#endif
 
 // Also on sys.reboot: the Lua state goes away with the listener, the SDK and the queue stay
 static dmExtension::Result FinalizeTenjin(dmExtension::Params* params)
@@ -902,8 +932,24 @@ static dmExtension::Result AppFinalizeTenjin(dmExtension::AppParams* params)
     return dmExtension::RESULT_OK;
 }
 
+#if defined(TENJIN_ENGINE_EVENTS)
+// Runs before AppInitialize on every engine start
+static dmExtension::Result RegisterTenjin(dmExtension::HExtension extension)
+{
+    dmExtension::SetAppInitializeFn(extension, AppInitializeTenjin);
+    dmExtension::SetAppFinalizeFn(extension, AppFinalizeTenjin);
+    dmExtension::SetInitializeFn(extension, InitializeTenjin);
+    dmExtension::SetFinalizeFn(extension, FinalizeTenjin);
+    dmExtension::SetUpdateFn(extension, UpdateTenjin);
+    dmExtension::SetEventFn(extension, OnEventTenjin);
+    return dmExtension::RESULT_OK;
+}
+
+DM_DECLARE_EXTENSION(EXTENSION_NAME, RegisterTenjin, 0)
+#else
 DM_DECLARE_EXTENSION(EXTENSION_NAME, LIB_NAME, AppInitializeTenjin, AppFinalizeTenjin, InitializeTenjin, UpdateTenjin,
                      OnEventTenjin, FinalizeTenjin)
+#endif
 
 #else // Tenjin has no SDK here: no module, games check `if tenjin then`
 
@@ -931,7 +977,20 @@ static dmExtension::Result FinalizeTenjin(dmExtension::Params* params)
     return dmExtension::RESULT_OK;
 }
 
+#if defined(TENJIN_ENGINE_EVENTS)
+static dmExtension::Result RegisterTenjin(dmExtension::HExtension extension)
+{
+    dmExtension::SetAppInitializeFn(extension, AppInitializeTenjin);
+    dmExtension::SetAppFinalizeFn(extension, AppFinalizeTenjin);
+    dmExtension::SetInitializeFn(extension, InitializeTenjin);
+    dmExtension::SetFinalizeFn(extension, FinalizeTenjin);
+    return dmExtension::RESULT_OK;
+}
+
+DM_DECLARE_EXTENSION(EXTENSION_NAME, RegisterTenjin, 0)
+#else
 DM_DECLARE_EXTENSION(EXTENSION_NAME, LIB_NAME, AppInitializeTenjin, AppFinalizeTenjin, InitializeTenjin, 0, 0,
                      FinalizeTenjin)
+#endif
 
 #endif

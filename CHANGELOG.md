@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.1 — 2026-12-16
+
+- Defold 1.14.2 no longer warns `Extension 'Tenjin' uses deprecated FExtensionOnEvent and ExtensionEvent`: on
+  1.14.2 and newer the extension is declared through a register callback and listens to the generic engine events.
+  Connect on window focus gained and sending the S2S queue on focus lost and minimized work as before. Defold 1.14.1
+  keeps the old declaration.
+
 ## 1.0.0 — 2026-12-09
 
 First release, written from scratch. It replaces the `maningame/defold_tenjin` fork of def_tenjin and keeps what the

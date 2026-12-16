@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Host tests, no engine, no SDK and no network: the extension as a Lua module for Lua 5.1 and LuaJIT, with the
 # engine, the Tenjin SDK and the network replaced by mocks (test/host_sdk.h, test/host/tenjin_host.cpp) running
-# test/cases.lua, then under ASan and UBSan.
+# test/cases.lua, then under ASan and UBSan. The stand-in is Defold 1.14.2; one more build with TENJIN_HOST_LEGACY
+# runs the cases on the extension declaration and app events of 1.14.1.
 #
 #   test/host.sh
 #
@@ -38,6 +39,7 @@ build() { # build <dir> <Lua headers> [flags]: tenjin_host.so for that Lua
 build lua51 /usr/include/lua5.1
 build luajit "$LUAJIT_DIR/src"
 build asan /usr/include/lua5.1 $SANITIZE
+build legacy /usr/include/lua5.1 -DTENJIN_HOST_LEGACY
 
 run() { # run <dir with tenjin_host.so> <interpreter...>
   local dir=$1
@@ -50,6 +52,8 @@ run() { # run <dir with tenjin_host.so> <interpreter...>
 run lua51 lua5.1
 run luajit "$LUAJIT"
 run luajit "$LUAJIT" -joff
+echo "== Defold 1.14.1 declaration and events"
+run legacy lua5.1
 
 echo "== ASan + UBSan, lua5.1"
 asan=$(g++ -print-file-name=libasan.so)

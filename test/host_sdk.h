@@ -156,16 +156,6 @@ enum Result
     RESULT_OK = 0,
 };
 
-enum EventID
-{
-    EVENT_ID_ACTIVATEAPP,
-    EVENT_ID_DEACTIVATEAPP,
-    EVENT_ID_ICONIFYAPP,
-    EVENT_ID_DEICONIFYAPP,
-    EVENT_ID_ENGINE_INITIALIZED,
-    EVENT_ID_ENGINE_DELETE,
-};
-
 struct AppParams
 {
     dmConfigFile::HConfig m_ConfigFile;
@@ -175,6 +165,22 @@ struct Params
 {
     dmConfigFile::HConfig m_ConfigFile;
     lua_State* m_L;
+};
+} // namespace dmExtension
+
+// Defold 1.14.2 by default; TENJIN_HOST_LEGACY stands for 1.14.1, without the register callback and generic events
+#if defined(TENJIN_HOST_LEGACY)
+
+namespace dmExtension
+{
+enum EventID
+{
+    EVENT_ID_ACTIVATEAPP,
+    EVENT_ID_DEACTIVATEAPP,
+    EVENT_ID_ICONIFYAPP,
+    EVENT_ID_DEICONIFYAPP,
+    EVENT_ID_ENGINE_INITIALIZED,
+    EVENT_ID_ENGINE_DELETE,
 };
 
 struct Event
@@ -196,5 +202,85 @@ struct HostExtension
 // The harness drives the extension through these instead of the engine
 #define DM_DECLARE_EXTENSION(symbol, name, app_init, app_final, init, update, on_event, final)                        \
     HostExtension g_HostExtension = {app_init, app_final, init, update, on_event, final};
+
+#else
+
+typedef uint64_t dmhash_t;
+
+// dmsdk/engine/engine_event.h: the engine events, hashes and values as in the engine
+namespace dmEngine
+{
+static const dmhash_t EVENT_STATE = 0xd92614b3c5b3e228ULL;
+static const dmhash_t EVENT_WINDOW = 0xb21cd20030d03b2fULL;
+
+enum State
+{
+    STATE_INITIALIZED = 4,
+    STATE_DELETE_BEGIN = 5,
+};
+
+struct StateEvent
+{
+    State m_State;
+};
+
+enum WindowEventType
+{
+    WINDOW_EVENT_RESIZED = 0,
+    WINDOW_EVENT_MINIMIZED = 1,
+    WINDOW_EVENT_RESTORED = 2,
+    WINDOW_EVENT_FOCUS_GAINED = 3,
+    WINDOW_EVENT_FOCUS_LOST = 4,
+};
+
+struct WindowEvent
+{
+    void* m_Window;
+    WindowEventType m_Type;
+    union
+    {
+        struct
+        {
+            uint32_t m_Width;
+            uint32_t m_Height;
+        } m_Resized;
+    } m_Data;
+};
+} // namespace dmEngine
+
+struct HostExtension
+{
+    dmExtension::Result (*app_initialize)(dmExtension::AppParams*);
+    dmExtension::Result (*app_finalize)(dmExtension::AppParams*);
+    dmExtension::Result (*initialize)(dmExtension::Params*);
+    dmExtension::Result (*update)(dmExtension::Params*);
+    void (*on_event)(dmExtension::Params*, dmhash_t, const void*, uint32_t);
+    dmExtension::Result (*finalize)(dmExtension::Params*);
+};
+
+namespace dmExtension
+{
+typedef HostExtension* HExtension;
+
+inline void SetAppInitializeFn(HExtension e, Result (*fn)(AppParams*)) { e->app_initialize = fn; }
+inline void SetAppFinalizeFn(HExtension e, Result (*fn)(AppParams*)) { e->app_finalize = fn; }
+inline void SetInitializeFn(HExtension e, Result (*fn)(Params*)) { e->initialize = fn; }
+inline void SetFinalizeFn(HExtension e, Result (*fn)(Params*)) { e->finalize = fn; }
+inline void SetUpdateFn(HExtension e, Result (*fn)(Params*)) { e->update = fn; }
+inline void SetEventFn(HExtension e, void (*fn)(Params*, dmhash_t, const void*, uint32_t)) { e->on_event = fn; }
+} // namespace dmExtension
+
+struct HostExtensionDecl
+{
+    dmExtension::Result (*register_fn)(dmExtension::HExtension);
+    dmExtension::Result (*unregister_fn)(dmExtension::HExtension);
+};
+
+// The harness registers the extension on every launch, as the engine does, and drives it through g_HostExtension
+#define DM_DECLARE_EXTENSION_3(name, register_fn, unregister_fn)                                                      \
+    HostExtensionDecl g_HostExtensionDecl = {register_fn, unregister_fn};
+#define DM_DECLARE_EXTENSION(name, register_fn, unregister_fn) DM_DECLARE_EXTENSION_3(name, register_fn, unregister_fn)
+
+#endif
 
 #endif

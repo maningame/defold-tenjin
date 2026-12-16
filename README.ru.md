@@ -31,7 +31,7 @@ Tenjin нет, и повторный запрос удваивает выруч�
 В `game.project` → **Project → Dependencies**, затем **Project → Fetch Libraries**:
 
 ```ini
-https://github.com/maningame/defold-tenjin/archive/refs/tags/1.0.0.zip
+https://github.com/maningame/defold-tenjin/archive/refs/tags/1.0.1.zip
 ```
 
 ## Быстрый старт
@@ -135,8 +135,9 @@ local id, err = tenjin.purchase_s2s({ product_id = "gold_1", currency = "RUB", p
 ## Тесты
 
 `test/host.sh` гоняет расширение как Lua-модуль, движок, SDK и сеть заменены моками (Lua 5.1, LuaJIT, ASan и
-UBSan). `test/java.sh` компилирует Java-мост против настоящего SDK и сверяет все JNI-сигнатуры. `test/e2e.sh`
-добавляет сквозной прогон примера на headless Linux с подменным SDK против мок-сервера S2S.
+UBSan), и ещё раз на объявлении расширения и событиях приложения из Defold 1.14.1. `test/java.sh` компилирует
+Java-мост против настоящего SDK и сверяет все JNI-сигнатуры. `test/e2e.sh` добавляет сквозной прогон примера на
+headless Linux с подменным SDK против мок-сервера S2S.
 
 ## Лицензия
 

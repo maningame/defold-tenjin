@@ -325,7 +325,7 @@ case("s2s: the request, exactly", function()
   tenjin.init({ consent = true })
   frame()
   eq(mock.transport().url, "https://track.tenjin.com/v0/purchase", "endpoint")
-  eq(mock.transport().user_agent, "defold-tenjin/1.0.0 (android 14; Pixel 8)", "user agent")
+  eq(mock.transport().user_agent, "defold-tenjin/1.0.1 (android 14; Pixel 8)", "user agent")
   local id = tenjin.purchase_s2s(GOLD)
   eq(#id, 16, "purchase id")
   local requests = mock.requests()
@@ -615,6 +615,29 @@ case("s2s: one request at a time, oldest first", function()
   mock.answer(200)
   frame()
   eq(one_request().product_id, "p3", "third")
+end)
+
+case("s2s: focus lost and minimized send at once, other engine events do not", function()
+  started()
+
+  for i = 1, 3 do
+    tenjin.purchase_s2s({ product_id = "p" .. i, currency = "USD", price = i })
+  end
+
+  eq(one_request().product_id, "p1", "first")
+  mock.answer(200)
+
+  for _, name in ipairs({ "started", "resize", "deiconify", "activate", "deleting" }) do
+    mock.event(name)
+  end
+
+  no_request()
+  eq(table.concat(mock.calls(), " | "), "connect", "focus gained only connects")
+  mock.event("deactivate")
+  eq(one_request().product_id, "p2", "focus lost")
+  mock.answer(200)
+  mock.event("iconify")
+  eq(one_request().product_id, "p3", "minimized")
 end)
 
 case("s2s: at most 50 purchases", function()

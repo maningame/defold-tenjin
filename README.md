@@ -31,7 +31,7 @@ Tenjin has no idempotency key, and a repeated request doubles the revenue.
 Add to `game.project` → **Project → Dependencies**, then **Project → Fetch Libraries**:
 
 ```ini
-https://github.com/maningame/defold-tenjin/archive/refs/tags/1.0.0.zip
+https://github.com/maningame/defold-tenjin/archive/refs/tags/1.0.1.zip
 ```
 
 ## Quick start
@@ -137,9 +137,9 @@ Editor hints: `tenjin/api/tenjin.script_api`.
 ## Tests
 
 `test/host.sh` runs the extension as a Lua module with the engine, the SDK and the network replaced by mocks (Lua
-5.1, LuaJIT, ASan and UBSan). `test/java.sh` compiles the Java bridge against the real SDK and checks every JNI
-signature. `test/e2e.sh` adds an end-to-end run of the example on headless Linux over a stand-in SDK against a mock
-S2S server.
+5.1, LuaJIT, ASan and UBSan), and once more on the extension declaration and app events of Defold 1.14.1.
+`test/java.sh` compiles the Java bridge against the real SDK and checks every JNI signature. `test/e2e.sh` adds an
+end-to-end run of the example on headless Linux over a stand-in SDK against a mock S2S server.
 
 ## License
 

@@ -46,8 +46,8 @@ tenjin.init({ consent = true })   -- true, false or "cmp"
   strings a consent platform left on the device). Required: the extension does not guess consent.
 - Returns `true`, or `false` (logged) when the SDK could not be created.
 - After `sys.reboot` the game calls `init` again; it applies the consent and connects again, the instance stays.
-- `connect` is repeated by the extension on every app activation (`EVENT_ID_ACTIVATEAPP`), as the SDK requires on
-  each resume. The SDK skips repeats within 30 s itself.
+- `connect` is repeated by the extension on every app activation (window focus gained; `EVENT_ID_ACTIVATEAPP` on
+  Defold 1.14.1), as the SDK requires on each resume. The SDK skips repeats within 30 s itself.
 
 ```lua
 tenjin.set_consent(consent)                          -- same values as in init
