@@ -31,7 +31,7 @@
 В `game.project` → **Project → Dependencies**, затем **Project → Fetch Libraries**:
 
 ```ini
-https://github.com/maningame/defold-tenjin/archive/refs/tags/1.1.0.zip
+https://github.com/maningame/defold-tenjin/archive/refs/tags/1.1.1.zip
 ```
 
 ## Быстрый старт

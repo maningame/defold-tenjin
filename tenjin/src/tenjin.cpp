@@ -47,7 +47,7 @@
 namespace dmTenjin
 {
 
-static const char* VERSION = "1.1.0";
+static const char* VERSION = "1.1.1";
 static const char* S2S_URL = "https://track.tenjin.com/v0/purchase";
 static const size_t MAX_BUFFERED_CALLS = 100;
 static const size_t MAX_KEPT_REPORTS = 100;

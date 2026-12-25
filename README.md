@@ -31,7 +31,7 @@ its own: Tenjin has no idempotency key, and a repeated request doubles the reven
 Add to `game.project` → **Project → Dependencies**, then **Project → Fetch Libraries**:
 
 ```ini
-https://github.com/maningame/defold-tenjin/archive/refs/tags/1.1.0.zip
+https://github.com/maningame/defold-tenjin/archive/refs/tags/1.1.1.zip
 ```
 
 ## Quick start

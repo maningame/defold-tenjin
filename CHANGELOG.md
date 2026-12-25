@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1 — 2026-12-25
+
+The manifest of the extension now names the SDK versions of the game. Without them Android added `READ_PHONE_STATE`,
+`READ_EXTERNAL_STORAGE` and `WRITE_EXTERNAL_STORAGE` to every game with the extension; it needs none of them. A game that
+removed them in its own manifest can drop that.
+
 ## 1.1.0 — 2026-12-25
 
 S2S purchases follow the player's consent and no longer go out twice on their own. The Lua API and the queue file stay
