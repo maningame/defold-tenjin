@@ -1,2 +1,5 @@
 [native_extension]
 app_manifest = /example/e2e.appmanifest
+
+[network]
+ssl_certificates = /example/cacert.pem

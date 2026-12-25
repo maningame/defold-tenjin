@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.1.0 — 2026-12-25
+
+S2S purchases follow the player's consent and no longer go out twice on their own. The Lua API and the queue file stay
+compatible; see "Upgrading from 1.0" in the README.
+
+**Changed**
+
+- An S2S purchase with an unknown outcome (5xx, no answer) is no longer sent again at the next launch: Tenjin cannot
+  tell a repeat from a new purchase. `[tenjin] s2s_retry_unknown = 1` brings the one automatic resend back,
+  `tenjin.flush_s2s(true)` works as before.
+- Without consent nothing goes to the S2S endpoint. `consent = false`, or `"cmp"` with a refusal, stopped only the SDK
+  before. `purchase_s2s` then returns `nil`; purchases taken with consent wait for it to come back.
+- `purchase_s2s` returns `nil` and the reason when the purchase could not be written to disk, instead of an id.
+- `flush_s2s` accepts only a boolean or nothing: `"false"` and `0` used to force a resend.
+- A full queue gives up its oldest unknown purchase for a new one. New event `s2s_dropped`.
+
+**Fixed**
+
+- Android: the advertising id is read only after an opt-in and forgotten on an opt-out, also when the request for it
+  ends later.
+- `flush_s2s(true)` covers the purchases unknown at the call, each once. A purchase made later could be sent twice.
+- A queue file that cannot be read for the moment is no longer taken for an empty one and overwritten.
+- `s2s_send` is reported only for a request that really leaves.
+- Closing the app no longer waits up to 10 s for a connection, and a request that had not left stays pending.
+- A server that sends its answer byte by byte cannot hold the queue past the 15 s limit; a complete answer is taken at
+  once, without waiting for the server to close.
+- The body of an answer goes to the log and the listener without the SDK key and the player's ids.
+- iOS: S2S requests carry `developer_device_id`, which Tenjin requires there.
+- Prices stay right when a library switches the C locale to a decimal comma.
+- A warning in the log when `network.ssl_certificates` is empty: Defold then does not check the server certificate.
+
 ## 1.0.1 — 2026-12-16
 
 - Defold 1.14.2 no longer warns `Extension 'Tenjin' uses deprecated FExtensionOnEvent and ExtensionEvent`: on

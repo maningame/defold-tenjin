@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
 
 namespace dmTenjin
 {
@@ -15,10 +16,13 @@ enum Postponed
     POSTPONED_NONE = 0,
     POSTPONED_NOT_INITIALIZED = 1,
     POSTPONED_NO_INSTALLATION_ID = 2,
+    POSTPONED_NO_CONSENT = 3,
 };
 
-static const char* POSTPONED_NAMES[] = {"", "not_initialized", "no_installation_id"};
+static const char* POSTPONED_NAMES[] = {"", "not_initialized", "no_installation_id", "no_consent"};
 static const char* FILE_HEADER = "tenjin-s2s 1";
+static const int64_t MAX_TIME = 1000000000000ll; // seconds; keeps the arithmetic on saved times in range
+static const int64_t CLOCK_SLACK = 24 * 60 * 60;
 
 void Report::Text(const char* key, const std::string& value)
 {
@@ -146,18 +150,38 @@ static bool UrlDecode(const std::string& value, std::string* out)
     return true;
 }
 
-std::string FormatPrice(double price)
+// printf and strtod follow the C locale, which any library in the game may change: "0,99" would be a wrong price in
+// the request and a broken line in the file
+static char LocalePoint()
+{
+    char buffer[8];
+    snprintf(buffer, sizeof(buffer), "%.1f", 0.5);
+    return buffer[1];
+}
+
+static std::string FormatDouble(const char* format, double value)
 {
     char buffer[64];
-    snprintf(buffer, sizeof(buffer), "%.14g", price);
+    snprintf(buffer, sizeof(buffer), format, value);
+    char point = LocalePoint();
+
+    for (char* p = buffer; *p; ++p)
+    {
+        if (*p == point)
+            *p = '.';
+    }
+
     return buffer;
+}
+
+std::string FormatPrice(double price)
+{
+    return FormatDouble("%.14g", price);
 }
 
 static std::string FormatNumber(double value)
 {
-    char buffer[64];
-    snprintf(buffer, sizeof(buffer), "%.17g", value);
-    return buffer;
+    return FormatDouble("%.17g", value);
 }
 
 static std::string FormatInt(int64_t value)
@@ -187,8 +211,17 @@ static bool ParseNumber(const std::string& text, double* out)
     if (text.empty())
         return false;
 
+    std::string local = text;
+    char point = LocalePoint();
+
+    for (size_t i = 0; i < local.size(); ++i)
+    {
+        if (local[i] == '.')
+            local[i] = point;
+    }
+
     char* end = 0;
-    double value = strtod(text.c_str(), &end);
+    double value = strtod(local.c_str(), &end);
 
     if (*end != 0 || !(value == value))
         return false;
@@ -197,17 +230,146 @@ static bool ParseNumber(const std::string& text, double* out)
     return true;
 }
 
+static int StatusAt(const std::string& data, size_t pos)
+{
+    // HTTP/1.1 200
+    if (data.size() < pos + 12 || data.compare(pos, 5, "HTTP/") != 0 || data[pos + 8] != ' ')
+        return 0;
+
+    int status = 0;
+
+    for (size_t i = pos + 9; i < pos + 12; ++i)
+    {
+        if (data[i] < '0' || data[i] > '9')
+            return 0;
+
+        status = status * 10 + (data[i] - '0');
+    }
+
+    return status;
+}
+
+// Content-Length of the headers between pos and end, -1 without one
+static int64_t ContentLength(const std::string& data, size_t pos, size_t end)
+{
+    static const char* NAME = "content-length:";
+    const size_t name_size = strlen(NAME);
+
+    while ((pos = data.find("\r\n", pos)) != std::string::npos && pos < end)
+    {
+        pos += 2;
+        size_t i = 0;
+
+        while (i < name_size && pos + i < end)
+        {
+            char c = data[pos + i];
+
+            if ((c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c) != NAME[i])
+                break;
+
+            ++i;
+        }
+
+        if (i < name_size)
+            continue;
+
+        size_t p = pos + name_size;
+
+        while (p < end && data[p] == ' ')
+            ++p;
+
+        int64_t length = -1;
+
+        while (p < end && data[p] >= '0' && data[p] <= '9' && length < 1000000000)
+        {
+            length = (length < 0 ? 0 : length) * 10 + (data[p] - '0');
+            ++p;
+        }
+
+        return length;
+    }
+
+    return -1;
+}
+
+bool ParseAnswer(const std::string& data, int* status, std::string* body)
+{
+    size_t pos = 0;
+    body->clear();
+
+    for (;;)
+    {
+        *status = StatusAt(data, pos);
+        size_t end = data.find("\r\n\r\n", pos);
+        bool interim = *status >= 100 && *status < 200;
+
+        if (end == std::string::npos)
+        {
+            if (interim)
+                *status = 0;
+
+            return false;
+        }
+
+        if (interim)
+        {
+            pos = end + 4;
+            continue;
+        }
+
+        body->assign(data, end + 4, std::string::npos);
+        int64_t length = ContentLength(data, pos, end);
+        return *status == 204 || (length >= 0 && (int64_t)body->size() >= length);
+    }
+}
+
+static bool IsWordByte(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+static void RedactOne(std::string* text, const std::string& secret)
+{
+    static const char* MASK = "***";
+    size_t pos = 0;
+
+    while (!secret.empty() && (pos = text->find(secret, pos)) != std::string::npos)
+    {
+        size_t end = pos + secret.size();
+        bool whole = (pos == 0 || !IsWordByte((*text)[pos - 1])) && (end >= text->size() || !IsWordByte((*text)[end]));
+
+        if (secret.size() < 8 && !whole)
+        {
+            ++pos;
+            continue;
+        }
+
+        text->replace(pos, secret.size(), MASK);
+        pos += strlen(MASK);
+    }
+}
+
+void Redact(std::string* text, const std::vector<std::string>& secrets)
+{
+    for (size_t i = 0; i < secrets.size(); ++i)
+    {
+        RedactOne(text, UrlEncode(secrets[i]));
+        RedactOne(text, secrets[i]);
+    }
+}
+
 Queue::Queue()
     : m_Seed(0x9e3779b97f4a7c15ull)
     , m_NextRequest(0)
     , m_Ready(false)
     , m_Paused(false)
-    , m_Force(false)
+    , m_Permission(PERMISSION_UNKNOWN)
     , m_Failures(0)
     , m_NextTry(0)
     , m_InFlight(false)
     , m_InFlightRequest(0)
     , m_InFlightPrevious(STATUS_PENDING)
+    , m_InFlightForced(false)
     , m_SentAt(0)
     , m_Dirty(false)
     , m_SaveAfter(0)
@@ -260,8 +422,8 @@ static bool Contains(const std::vector<std::string>& list, const std::string& va
     return false;
 }
 
-// Oldest first: a pending purchase, or with force an unknown one not yet tried in this flush
-int Queue::FindNext()
+// Oldest first: a pending purchase, or an unknown one flush_s2s(true) was called for
+int Queue::FindNext() const
 {
     for (size_t i = 0; i < m_Items.size(); ++i)
     {
@@ -270,13 +432,71 @@ int Queue::FindNext()
         if (item.status == STATUS_PENDING)
             return (int)i;
 
-        if (m_Force && item.status == STATUS_UNKNOWN && !Contains(m_ForceTried, item.id))
+        if (item.status == STATUS_UNKNOWN && Contains(m_ForceIds, item.id))
             return (int)i;
     }
 
-    m_Force = false;
-    m_ForceTried.clear();
     return -1;
+}
+
+void Queue::FillDropped(Report* report, const Item& item, const char* reason)
+{
+    report->event = "s2s_dropped";
+    report->Text("id", item.id);
+    report->Text("product_id", item.purchase.product_id);
+    report->Text("status", item.status == STATUS_UNKNOWN ? "unknown" : "pending");
+    report->Number("attempts", item.attempts);
+    report->Text("reason", reason);
+}
+
+void Queue::Drop(size_t index, const char* reason)
+{
+    Report report;
+    FillDropped(&report, m_Items[index], reason);
+    PushReport(report);
+    m_Items.erase(m_Items.begin() + index);
+    m_Dirty = true;
+}
+
+void Queue::SetPermission(Permission permission, double now)
+{
+    bool allowed_now = permission == PERMISSION_ALLOWED && m_Permission != PERMISSION_ALLOWED;
+    m_Permission = permission;
+
+    if (permission == PERMISSION_DENIED)
+    {
+        m_ForceIds.clear();
+
+        // A request already on its way cannot be called back; its purchase was taken with permission anyway
+        for (size_t i = m_Items.size(); i-- > 0;)
+        {
+            if (!m_Items[i].consented && !(m_InFlight && m_Items[i].id == m_InFlightItem))
+                Drop(i, "no_consent");
+        }
+    }
+
+    if (permission != PERMISSION_ALLOWED)
+        return;
+
+    for (size_t i = 0; i < m_Items.size(); ++i)
+    {
+        if (!m_Items[i].consented)
+        {
+            m_Items[i].consented = true;
+            m_Dirty = true;
+        }
+
+        if (m_Items[i].postponed == POSTPONED_NO_CONSENT)
+            m_Items[i].postponed = POSTPONED_NONE;
+    }
+
+    if (allowed_now)
+        Wake(now);
+}
+
+void Queue::OnLoadFailed(const std::string& error)
+{
+    ReportError("load_failed", 0, 0, error);
 }
 
 void Queue::PushReport(const Report& report)
@@ -326,8 +546,15 @@ void Queue::Retry(double now)
     m_NextTry = now + (delay < S2S_BACKOFF_MAX ? delay : S2S_BACKOFF_MAX);
 }
 
-void Queue::Load(const std::string& data, int64_t wall)
+void Queue::Load(const std::string& data, int64_t wall, bool retry_unknown)
 {
+    // Never written by the extension: a power loss can leave a file without its contents
+    if (data.empty())
+    {
+        ReportError("load_failed", 0, 0, "the file is empty");
+        return;
+    }
+
     size_t start = 0;
     bool header = false;
     bool changed = false;
@@ -364,6 +591,7 @@ void Queue::Load(const std::string& data, int64_t wall)
         item.status = STATUS_PENDING;
         item.attempts = 0;
         item.resent = false;
+        item.consented = false;
         item.postponed = POSTPONED_NONE;
 
         bool ok = true;
@@ -403,7 +631,7 @@ void Queue::Load(const std::string& data, int64_t wall)
             if (key == "id")
                 item.id = value;
             else if (key == "created")
-                ok = has_created = ParseInt(value, &item.created);
+                ok = has_created = ParseInt(value, &item.created) && item.created >= 0 && item.created <= MAX_TIME;
             else if (key == "product_id")
                 item.purchase.product_id = value;
             else if (key == "currency")
@@ -421,11 +649,13 @@ void Queue::Load(const std::string& data, int64_t wall)
             }
             else if (key == "attempts")
             {
-                ok = ParseInt(value, &number) && number >= 0;
+                ok = ParseInt(value, &number) && number >= 0 && number <= MAX_QUANTITY;
                 item.attempts = (uint32_t)number;
             }
             else if (key == "resent")
                 item.resent = value == "1";
+            else if (key == "consent") // since 1.1.0, older versions skip it
+                item.consented = value == "1";
             else if (key == "error")
                 item.error = value;
         }
@@ -438,6 +668,13 @@ void Queue::Load(const std::string& data, int64_t wall)
             ++bad;
             changed = true;
             continue;
+        }
+
+        // Saved while the clock was ahead: without this it would never expire
+        if (item.created > wall + CLOCK_SLACK)
+        {
+            item.created = wall;
+            changed = true;
         }
 
         if (wall - item.created > S2S_TTL)
@@ -453,9 +690,9 @@ void Queue::Load(const std::string& data, int64_t wall)
             continue;
         }
 
-        // The one automatic resend of an unknown purchase is used right now: if this launch gets no answer
-        // either, the purchase stays unknown for good
-        if (item.status == STATUS_UNKNOWN && !item.resent)
+        // The one automatic resend of an unknown purchase, only when the game asked for it (s2s_retry_unknown), is
+        // used right now: if this launch gets no answer either, the purchase stays unknown for good
+        if (retry_unknown && item.status == STATUS_UNKNOWN && !item.resent)
         {
             item.resent = true;
             item.status = STATUS_PENDING;
@@ -492,7 +729,7 @@ void Queue::Load(const std::string& data, int64_t wall)
         m_Dirty = true;
 }
 
-bool Queue::Push(const Purchase& purchase, int64_t wall, double now, std::string* id, std::string* error)
+bool Queue::Push(const Purchase& purchase, int64_t wall, std::string* id, std::string* save, std::string* error)
 {
     Purchase checked = purchase;
     const char* problem = CheckPurchase(&checked);
@@ -503,13 +740,47 @@ bool Queue::Push(const Purchase& purchase, int64_t wall, double now, std::string
         return false;
     }
 
-    if (m_Items.size() >= S2S_MAX_ITEMS)
+    const char* refused = 0;
+
+    if (m_Permission == PERMISSION_DENIED)
     {
-        *error = "the S2S queue is full";
+        refused = "no_consent";
+        *error = "the player did not consent";
+    }
+
+    m_StagedReports.clear();
+    m_Staged = m_Items;
+
+    // A new purchase that can be sent for sure is worth more than an old one that may be recorded already
+    if (!refused && m_Staged.size() >= S2S_MAX_ITEMS)
+    {
+        size_t i = 0;
+
+        while (i < m_Staged.size() &&
+               (m_Staged[i].status != STATUS_UNKNOWN || (m_InFlight && m_Staged[i].id == m_InFlightItem)))
+            ++i;
+
+        if (i < m_Staged.size())
+        {
+            Report report;
+            FillDropped(&report, m_Staged[i], "queue_overflow");
+            m_StagedReports.push_back(report);
+            m_Staged.erase(m_Staged.begin() + i);
+        }
+        else
+        {
+            refused = "queue_overflow";
+            *error = "the S2S queue is full";
+        }
+    }
+
+    if (refused)
+    {
+        m_Staged.clear();
 
         Report report;
         report.event = "s2s_error";
-        report.Text("reason", "queue_overflow");
+        report.Text("reason", refused);
         report.Text("product_id", checked.product_id);
         report.Number("status", 0);
         report.Text("message", *error);
@@ -525,10 +796,9 @@ bool Queue::Push(const Purchase& purchase, int64_t wall, double now, std::string
     item.status = STATUS_PENDING;
     item.attempts = 0;
     item.resent = false;
+    item.consented = m_Permission == PERMISSION_ALLOWED;
     item.postponed = POSTPONED_NONE;
-    m_Items.push_back(item);
-    m_Dirty = true;
-    *id = item.id;
+    m_Staged.push_back(item);
 
     Report report;
     report.event = "s2s_queued";
@@ -537,11 +807,32 @@ bool Queue::Push(const Purchase& purchase, int64_t wall, double now, std::string
     report.Text("currency", checked.currency);
     report.Number("quantity", (double)checked.quantity);
     report.Number("price", checked.price);
-    report.Number("queue", (double)m_Items.size());
-    PushReport(report);
+    report.Number("queue", (double)m_Staged.size());
+    m_StagedReports.push_back(report);
 
-    Wake(now);
+    *id = item.id;
+    *save = SerializeItems(m_Staged);
     return true;
+}
+
+void Queue::CommitPush(double now)
+{
+    m_Items.swap(m_Staged);
+    m_Staged.clear();
+
+    for (size_t i = 0; i < m_StagedReports.size(); ++i)
+        PushReport(m_StagedReports[i]);
+
+    m_StagedReports.clear();
+    m_Dirty = false;
+    Wake(now);
+}
+
+void Queue::AbortPush(const std::string& error)
+{
+    ReportError("save_failed", &m_Staged.back(), 0, error);
+    m_Staged.clear();
+    m_StagedReports.clear();
 }
 
 void Queue::SetReady(bool ready, double now)
@@ -563,10 +854,16 @@ void Queue::Flush(bool force, double now)
     m_Paused = false;
     m_NextTry = now;
 
-    if (force)
+    if (!force || m_Permission == PERMISSION_DENIED)
+        return;
+
+    // The list is fixed here: a purchase that becomes unknown later, the one in flight included, needs a new call
+    m_ForceIds.clear();
+
+    for (size_t i = 0; i < m_Items.size(); ++i)
     {
-        m_Force = true;
-        m_ForceTried.clear();
+        if (m_Items[i].status == STATUS_UNKNOWN && !(m_InFlight && m_Items[i].id == m_InFlightItem))
+            m_ForceIds.push_back(m_Items[i].id);
     }
 }
 
@@ -596,22 +893,22 @@ void Queue::Tick(int64_t wall, double now)
         m_Dirty = true;
     }
 
-    if (!m_Ready)
+    if (m_Ready && m_Permission != PERMISSION_DENIED)
+        return;
+
+    for (size_t i = 0; i < m_Items.size(); ++i)
     {
-        for (size_t i = 0; i < m_Items.size(); ++i)
+        if (m_Items[i].status == STATUS_PENDING)
         {
-            if (m_Items[i].status == STATUS_PENDING)
-            {
-                Postpone(&m_Items[i], POSTPONED_NOT_INITIALIZED);
-                break;
-            }
+            Postpone(&m_Items[i], m_Ready ? POSTPONED_NO_CONSENT : POSTPONED_NOT_INITIALIZED);
+            break;
         }
     }
 }
 
 bool Queue::WantsSend(double now)
 {
-    if (!m_Ready || m_InFlight || m_Paused || now < m_NextTry)
+    if (!m_Ready || m_Permission != PERMISSION_ALLOWED || m_InFlight || m_Paused || now < m_NextTry)
         return false;
 
     return FindNext() >= 0;
@@ -629,7 +926,7 @@ static void Param(std::string* query, const char* key, const std::string& value)
 
 bool Queue::StartSend(const Identity& identity, double now, Request* out, std::string* save)
 {
-    if (!m_Ready || m_InFlight)
+    if (!m_Ready || m_Permission != PERMISSION_ALLOWED || m_InFlight)
         return false;
 
     int index = FindNext();
@@ -650,8 +947,10 @@ bool Queue::StartSend(const Identity& identity, double now, Request* out, std::s
     item.postponed = POSTPONED_NONE;
     m_InFlightPrevious = item.status;
 
-    if (m_Force && item.status == STATUS_UNKNOWN)
-        m_ForceTried.push_back(item.id);
+    m_InFlightForced = item.status == STATUS_UNKNOWN;
+
+    if (m_InFlightForced)
+        m_ForceIds.erase(std::find(m_ForceIds.begin(), m_ForceIds.end(), item.id));
 
     // Marked before the request leaves: if the app dies during it, the purchase must come back as unknown
     item.status = STATUS_UNKNOWN;
@@ -661,6 +960,11 @@ bool Queue::StartSend(const Identity& identity, double now, Request* out, std::s
     std::string query;
     Param(&query, "analytics_installation_id", identity.installation_id);
     Param(&query, "advertising_id", identity.advertising_id);
+
+    // Required by Tenjin on iOS, unknown on Android
+    if (!identity.vendor_id.empty())
+        Param(&query, "developer_device_id", identity.vendor_id);
+
     Param(&query, "customer_user_id", p.customer_user_id);
     Param(&query, "bundle_id", identity.bundle_id);
     Param(&query, "platform", identity.platform);
@@ -680,6 +984,7 @@ bool Queue::StartSend(const Identity& identity, double now, Request* out, std::s
 
     out->id = m_NextRequest;
     out->query = query;
+    out->customer_user_id = p.customer_user_id;
 
     m_InFlight = true;
     m_InFlightRequest = out->id;
@@ -696,8 +1001,14 @@ bool Queue::StartSend(const Identity& identity, double now, Request* out, std::s
     report.Number("attempts", item.attempts);
     report.Flag("has_advertising_id", !identity.advertising_id.empty());
     report.Flag("has_customer_user_id", !p.customer_user_id.empty());
-    PushReport(report);
+    m_SendReport = report;
     return true;
+}
+
+void Queue::ConfirmSend(uint32_t request)
+{
+    if (m_InFlight && request == m_InFlightRequest)
+        PushReport(m_SendReport);
 }
 
 void Queue::AbortSend(uint32_t request, const std::string& error, double now)
@@ -715,8 +1026,8 @@ void Queue::AbortSend(uint32_t request, const std::string& error, double now)
     item.status = m_InFlightPrevious;
     item.attempts -= 1;
 
-    if (!m_ForceTried.empty() && m_ForceTried.back() == item.id)
-        m_ForceTried.pop_back();
+    if (m_InFlightForced)
+        m_ForceIds.push_back(item.id);
 
     // Whatever else was waiting for the file is still not on disk
     m_Dirty = true;
@@ -867,12 +1178,17 @@ State Queue::GetState() const
 
 std::string Queue::Serialize() const
 {
+    return SerializeItems(m_Items);
+}
+
+std::string Queue::SerializeItems(const std::vector<Item>& items)
+{
     std::string out = FILE_HEADER;
     out.push_back('\n');
 
-    for (size_t i = 0; i < m_Items.size(); ++i)
+    for (size_t i = 0; i < items.size(); ++i)
     {
-        const Item& item = m_Items[i];
+        const Item& item = items[i];
         std::string line;
         Param(&line, "id", item.id);
         Param(&line, "created", FormatInt(item.created));
@@ -884,6 +1200,7 @@ std::string Queue::Serialize() const
         Param(&line, "status", item.status == STATUS_UNKNOWN ? "unknown" : "pending");
         Param(&line, "attempts", FormatInt(item.attempts));
         Param(&line, "resent", item.resent ? "1" : "0");
+        Param(&line, "consent", item.consented ? "1" : "0");
         Param(&line, "error", item.error);
         out.append(line);
         out.push_back('\n');

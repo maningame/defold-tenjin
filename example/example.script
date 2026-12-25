@@ -5,7 +5,7 @@
 -- End-to-end run on desktop against tools/mock_s2s.js (test/e2e.sh), with the stand-in SDK of
 -- example/e2e.appmanifest:
 --   <engine> --config=test.e2e=<step> --config=tenjin.test_url=http://127.0.0.1:<port>/v0/purchase
--- Steps: send, offline, resend, unknown, hang, resend_unknown. Exit code 0 means the step passed.
+-- Steps are the keys of E2E below. Exit code 0 means the step passed.
 
 local function finish(self, ok, message)
 	print((ok and "E2E OK " or "E2E FAIL ") .. self.step .. ": " .. message)
@@ -91,7 +91,98 @@ local E2E = {
 		end,
 		timeout = 40,
 	},
-	-- The unknown purchase of the step before gets its one resend at this launch
+	-- By default an unknown purchase stays where it is
+	stay_unknown = {
+		check = function(self, state)
+			if count(self, "s2s_send") > 0 then
+				return true, "FAIL: sent again"
+			elseif self.time > 3 and state.unknown == 1 then
+				return true, "not sent again"
+			end
+		end,
+	},
+	force = {
+		start = function(self)
+			tenjin.flush_s2s(true)
+		end,
+		check = function(self, state)
+			if state.total == 0 and count(self, "s2s_result", "outcome", "accepted") == 1 then
+				return true, "flush_s2s(true) delivered it"
+			end
+		end,
+	},
+	refused = {
+		consent = false,
+		start = function(self)
+			self.id, self.err = tenjin.purchase_s2s({ product_id = "gold_refused", currency = "rub", price = 99 })
+		end,
+		check = function(self, state)
+			if self.time > 2 and not self.id and state.total == 0 and tenjin.get_advertising_id() == "" then
+				return true, self.err
+			end
+		end,
+	},
+	-- Consent is withdrawn right after the purchase left; the next one must not go
+	revoked = {
+		start = function(self)
+			purchase_s2s(self, "before")
+			purchase_s2s(self, "held")
+			tenjin.set_consent(false)
+		end,
+		check = function(self, state)
+			if self.time > 2 and count(self, "s2s_send") == 1 and state.pending == 1 then
+				return true, "one sent, one held"
+			end
+		end,
+	},
+	-- The answer is complete but the server keeps the connection open: no need to wait for the timeout
+	keepalive = {
+		start = function(self)
+			purchase_s2s(self, "keepalive")
+		end,
+		check = function(self, state)
+			if count(self, "s2s_result", "outcome", "accepted") == 1 and self.time < 5 then
+				return true, "did not wait for the server to close"
+			end
+		end,
+		timeout = 5,
+	},
+	-- One byte a second: the limit for the answer is for the whole answer
+	trickle = {
+		start = function(self)
+			purchase_s2s(self, "trickle")
+		end,
+		check = function(self, state)
+			if count(self, "s2s_result", "outcome", "unknown") == 1 then
+				return true, "gave up on a slow answer"
+			end
+		end,
+		timeout = 22,
+	},
+	reset = {
+		start = function(self)
+			purchase_s2s(self, "reset")
+		end,
+		check = function(self, state)
+			for _, item in ipairs(self.events) do
+				if item.event == "s2s_result" and item.data.outcome == "unknown" and item.data.sent and item.data.status == 0 then
+					return true, "unknown after a reset"
+				end
+			end
+		end,
+	},
+	-- The app closes during a request; test/e2e.sh measures how long that takes and reads the saved queue
+	quit = {
+		start = function(self)
+			purchase_s2s(self, "quit")
+		end,
+		check = function(self, state)
+			if self.time > 1.5 and state.sending then
+				return true, "closing during a request"
+			end
+		end,
+	},
+	-- With s2s_retry_unknown the unknown purchase of the step before gets its one resend at this launch
 	resend_unknown = {
 		check = function(self, state)
 			if state.total == 0 and count(self, "s2s_resend") == 1 and count(self, "s2s_result", "outcome", "accepted") == 1 then
@@ -124,10 +215,10 @@ function init(self)
 	end)
 
 	tenjin.set_customer_user_id("e2e-user")
-	tenjin.init({ consent = true })
+	local step = E2E[self.step]
+	tenjin.init({ consent = not step or step.consent ~= false })
 
 	if self.step ~= "" then
-		local step = E2E[self.step]
 
 		if not step then
 			finish(self, false, "unknown step")
@@ -153,7 +244,7 @@ function update(self, dt)
 		local done, message = step.check(self, state)
 
 		if done then
-			finish(self, true, message)
+			finish(self, not message:find("^FAIL"), message)
 		elseif self.time > (step.timeout or 20) then
 			finish(self, false, string.format("timeout: total %d, pending %d, unknown %d", state.total, state.pending, state.unknown))
 		end

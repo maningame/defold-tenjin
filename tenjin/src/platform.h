@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string>
+#include <vector>
 
 namespace dmTenjin
 {
@@ -52,13 +53,15 @@ struct DeviceInfo
     std::string app_version;
     std::string locale;
     std::string device_model;
+    std::string vendor_id; // iOS: identifierForVendor
 };
 
 // SDK bridge. Create runs once per process; false when the SDK is not there
 bool BridgeCreate(const SdkSettings& settings);
 void BridgeSetCustomerUserId(const std::string& id);
 void BridgeSetGoogleDma(bool ad_personalization, bool ad_user_data);
-// Returns whether the SDK is opted in afterwards (for CONSENT_CMP: what the consent platform said)
+// Returns whether the SDK is opted in afterwards (for CONSENT_CMP: what the consent platform said). The advertising id
+// is read only after an opt-in and forgotten on an opt-out
 bool BridgeSetConsent(Consent consent);
 void BridgeConnect();
 void BridgeEvent(const std::string& name);
@@ -81,11 +84,20 @@ struct Answer
 bool TransportInit(const std::string& url, const std::string& user_agent);
 void TransportSend(uint32_t id, const std::string& query);
 bool TransportPoll(Answer* answer);
-void TransportFinal();
+// Cuts the request on its way without waiting for the network. answers: what TransportPoll has not returned yet,
+// with sent = false for a request that never left
+void TransportFinal(std::vector<Answer>* answers);
 
 // The saved S2S queue
 void StorageSetPath(const std::string& path);
-bool StorageLoad(std::string* data);
+enum LoadResult
+{
+    LOAD_OK = 0,
+    LOAD_NO_FILE = 1,
+    LOAD_FAILED = 2, // the file is there, or may be there, and must not be overwritten
+};
+LoadResult StorageLoad(std::string* data, std::string* error);
+// True only when the data is on disk under the final name
 bool StorageSave(const std::string& data, std::string* error);
 
 } // namespace dmTenjin

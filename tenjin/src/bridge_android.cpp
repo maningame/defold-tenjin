@@ -147,6 +147,10 @@ static void CallWithBytes(jmethodID method, const std::string& text)
 
     dmAndroid::ThreadAttacher attacher;
     JNIEnv* env = attacher.GetEnv();
+
+    if (!env)
+        return;
+
     jbyteArray bytes = NewBytes(env, text);
 
     if (!CheckJavaException(env) && bytes)
@@ -171,6 +175,10 @@ void BridgeSetGoogleDma(bool ad_personalization, bool ad_user_data)
 
     dmAndroid::ThreadAttacher attacher;
     JNIEnv* env = attacher.GetEnv();
+
+    if (!env)
+        return;
+
     env->CallStaticVoidMethod(g_Methods.bridge, g_Methods.set_google_dma, ad_personalization ? JNI_TRUE : JNI_FALSE,
                               ad_user_data ? JNI_TRUE : JNI_FALSE);
     CheckJavaException(env);
@@ -183,6 +191,10 @@ bool BridgeSetConsent(Consent consent)
 
     dmAndroid::ThreadAttacher attacher;
     JNIEnv* env = attacher.GetEnv();
+
+    if (!env)
+        return false;
+
     jboolean opted_in = env->CallStaticBooleanMethod(g_Methods.bridge, g_Methods.set_consent, (jint)consent);
     return !CheckJavaException(env) && opted_in == JNI_TRUE;
 }
@@ -194,6 +206,10 @@ void BridgeConnect()
 
     dmAndroid::ThreadAttacher attacher;
     JNIEnv* env = attacher.GetEnv();
+
+    if (!env)
+        return;
+
     env->CallStaticVoidMethod(g_Methods.bridge, g_Methods.connect);
     CheckJavaException(env);
 }
@@ -210,6 +226,10 @@ void BridgeEventWithValue(const std::string& name, int value)
 
     dmAndroid::ThreadAttacher attacher;
     JNIEnv* env = attacher.GetEnv();
+
+    if (!env)
+        return;
+
     jbyteArray bytes = NewBytes(env, name);
 
     if (!CheckJavaException(env) && bytes)
@@ -229,6 +249,10 @@ void BridgePurchase(const StorePurchase& p)
 
     dmAndroid::ThreadAttacher attacher;
     JNIEnv* env = attacher.GetEnv();
+
+    if (!env)
+        return;
+
     jbyteArray product = NewBytes(env, p.product_id);
     jbyteArray currency = NewBytes(env, p.currency);
     jbyteArray data = NewBytes(env, p.receipt);
@@ -258,6 +282,10 @@ static std::string CallString(jmethodID method)
 
     dmAndroid::ThreadAttacher attacher;
     JNIEnv* env = attacher.GetEnv();
+
+    if (!env)
+        return std::string();
+
     jstring value = (jstring)env->CallStaticObjectMethod(g_Methods.bridge, method);
 
     if (CheckJavaException(env))
@@ -285,6 +313,10 @@ void BridgeGetDeviceInfo(DeviceInfo* info)
 
     dmAndroid::ThreadAttacher attacher;
     JNIEnv* env = attacher.GetEnv();
+
+    if (!env)
+        return;
+
     jbyteArray array = (jbyteArray)env->CallStaticObjectMethod(g_Methods.bridge, g_Methods.get_device_info);
 
     if (CheckJavaException(env) || !array)

@@ -22,7 +22,13 @@ public final class TenjinBridge {
     private static TenjinSDK sdk;
     private static Context context;
     private static TenjinSDK.AppStoreType appStore = TenjinSDK.AppStoreType.googleplay;
-    private static volatile String advertisingId = "";
+
+    // The advertising id lives only while the player agrees. Every opt-in and opt-out starts a new generation: a
+    // fetch from an earlier one finds its number out of date and throws the id away
+    private static final Object ID_LOCK = new Object();
+    private static String advertisingId = "";
+    private static int idGeneration = 0;
+    private static boolean optedIn = false;
 
     private TenjinBridge() {
     }
@@ -62,7 +68,6 @@ public final class TenjinBridge {
             sdk.setAppStore(appStore);
             // The SDK keeps this value on the device, so it is applied on every launch
             sdk.setCacheEventSetting(cacheEvents);
-            fetchAdvertisingId();
             return true;
         } catch (Throwable e) {
             Log.e(TAG, "the SDK could not be created", e);
@@ -71,16 +76,40 @@ public final class TenjinBridge {
         }
     }
 
+    private static void applyOptIn(boolean allowed) {
+        final int generation;
+        synchronized (ID_LOCK) {
+            if (allowed && optedIn) {
+                return;
+            }
+            optedIn = allowed;
+            generation = ++idGeneration;
+            advertisingId = "";
+        }
+        if (allowed) {
+            fetchAdvertisingId(generation);
+        }
+    }
+
     // AdvertisingIdClient must not run on the engine thread: it blocks on Google Play services
-    private static void fetchAdvertisingId() {
+    private static void fetchAdvertisingId(final int generation) {
         final Context appContext = context;
         Thread thread = new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
+                    synchronized (ID_LOCK) {
+                        if (generation != idGeneration) {
+                            return;
+                        }
+                    }
                     AdvertisingIdClient.Info info = AdvertisingIdClient.getAdvertisingIdInfo(appContext);
                     String id = info == null ? null : info.getId();
-                    advertisingId = id == null ? "" : id;
+                    synchronized (ID_LOCK) {
+                        if (generation == idGeneration) {
+                            advertisingId = id == null ? "" : id;
+                        }
+                    }
                 } catch (Throwable e) {
                     Log.w(TAG, "no advertising id: " + e);
                 }
@@ -110,24 +139,35 @@ public final class TenjinBridge {
         }
     }
 
-    // 0 opt out, 1 opt in, 2 from the consent platform. Returns whether the SDK is opted in afterwards
+    // 0 opt out, 1 opt in, 2 from the consent platform. Returns whether the SDK is opted in afterwards; false when it
+    // failed, since nothing may be sent without a sure yes
     public static boolean setConsent(int mode) {
+        boolean allowed = false;
         try {
+            if (mode == 0) {
+                applyOptIn(false);
+            }
             if (!ready("setConsent")) {
                 return false;
             }
             if (mode == 1) {
                 sdk.optIn();
-                return true;
+                allowed = true;
+            } else if (mode == 2) {
+                allowed = sdk.optInOutUsingCMP();
+            } else {
+                sdk.optOut();
             }
-            if (mode == 2) {
-                return sdk.optInOutUsingCMP();
-            }
-            sdk.optOut();
         } catch (Throwable e) {
             Log.e(TAG, "setConsent failed", e);
+            allowed = false;
         }
-        return false;
+        try {
+            applyOptIn(allowed);
+        } catch (Throwable e) {
+            Log.w(TAG, "no advertising id: " + e);
+        }
+        return allowed;
     }
 
     // The store again before every connect, as the SDK documentation prescribes
@@ -193,9 +233,11 @@ public final class TenjinBridge {
         return "";
     }
 
-    // Never blocks: "" until the background fetch from create is done
+    // Never blocks: "" without an opt-in and until the background fetch after it is done
     public static String getAdvertisingId() {
-        return advertisingId;
+        synchronized (ID_LOCK) {
+            return advertisingId;
+        }
     }
 
     // bundle id, API level, Android version, app version, locale, model: one per line

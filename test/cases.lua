@@ -73,16 +73,28 @@ local function relaunch(config)
   launch(config)
 end
 
+local function crash()
+  mock.crash()
+  launched = false
+end
+
 local function reset()
   if launched then
     quit()
   end
 
+  -- Left by a case that failed halfway
+  os.execute("chmod 700 '" .. DIR .. "'")
+  os.execute("rmdir '" .. queue_path() .. ".tmp' 2>/dev/null")
+  mock.break_storage(false)
+  mock.locale("C")
   os.remove(queue_path())
   os.remove(queue_path() .. ".tmp")
-  mock.sdk({ create_ok = true, cmp = false, installation_id = "inst-1", advertising_id = "gaid-1", transport_ok = true })
+  mock.sdk({ create_ok = true, cmp = false, installation_id = "inst-1", advertising_id = "gaid-1", transport_ok = true,
+    cut_unsent = false, vendor_id = "" })
 
-  for _, key in ipairs({ "tenjin.sdk_key", "tenjin.app_store", "tenjin.cache_events", "tenjin.test_url" }) do
+  for _, key in ipairs({ "tenjin.sdk_key", "tenjin.app_store", "tenjin.cache_events", "tenjin.test_url",
+    "tenjin.s2s_retry_unknown", "network.ssl_certificates" }) do
     mock.config(key, nil)
   end
 
@@ -325,7 +337,7 @@ case("s2s: the request, exactly", function()
   tenjin.init({ consent = true })
   frame()
   eq(mock.transport().url, "https://track.tenjin.com/v0/purchase", "endpoint")
-  eq(mock.transport().user_agent, "defold-tenjin/1.0.1 (android 14; Pixel 8)", "user agent")
+  eq(mock.transport().user_agent, "defold-tenjin/1.1.0 (android 14; Pixel 8)", "user agent")
   local id = tenjin.purchase_s2s(GOLD)
   eq(#id, 16, "purchase id")
   local requests = mock.requests()
@@ -387,20 +399,18 @@ case("s2s: the customer user id of the moment of purchase", function()
 end)
 
 case("s2s: advertising id follows the consent", function()
-  started(false)
-  tenjin.purchase_s2s(GOLD)
-  eq(one_request().advertising_id, "", "opt out")
-  mock.answer(200)
-  frame()
-  tenjin.set_consent("cmp")
-  tenjin.purchase_s2s(GOLD)
-  eq(one_request().advertising_id, "", "cmp without consent")
-  mock.answer(200)
-  frame()
   mock.sdk({ cmp = true })
-  tenjin.set_consent("cmp")
+  started("cmp")
   tenjin.purchase_s2s(GOLD)
   eq(one_request().advertising_id, "gaid-1", "cmp with consent")
+  eq(tenjin.get_advertising_id(), "gaid-1", "in Lua with consent")
+  mock.answer(200)
+  frame()
+  mock.sdk({ cmp = false })
+  tenjin.set_consent("cmp")
+  eq(tenjin.get_advertising_id(), "", "gone with the consent")
+  tenjin.set_consent(true)
+  eq(tenjin.get_advertising_id(), "gaid-1", "back with it")
 end)
 
 case("s2s: waits for init, reported once", function()
@@ -480,7 +490,8 @@ case("s2s: an answer lost after the request left is not repeated in the session"
   eq(state.pending, 0, "pending")
 end)
 
-case("s2s: 5xx is unknown, resent once at the next launch, then never on its own", function()
+case("s2s: with s2s_retry_unknown a 5xx is resent once at the next launch, then never on its own", function()
+  mock.config("tenjin.s2s_retry_unknown", "1")
   started()
   tenjin.purchase_s2s(GOLD)
   one_request()
@@ -514,8 +525,8 @@ case("s2s: the app dying during the request leaves an unknown purchase", functio
   one_request()
   quit()
   eq(saved_count("unknown"), 1, "unknown on disk")
-  launch()
-  eq(#take("s2s_resend"), 0, "events wait for a frame")
+  launch({ ["tenjin.s2s_retry_unknown"] = "1" })
+  eq(#take("s2s_restored"), 0, "events wait for a frame")
   frame()
   eq(#take("s2s_resend"), 1, "resend")
   tenjin.init({ consent = true })
@@ -685,17 +696,20 @@ case("s2s: purchases older than 7 days are dropped", function()
 end)
 
 case("s2s: a failed write keeps the request from leaving", function()
-  started()
+  launch()
+  ok(tenjin.purchase_s2s(GOLD), "taken before init")
   os.execute("chmod 500 '" .. DIR .. "'")
-  tenjin.purchase_s2s(GOLD)
+  tenjin.init({ consent = true })
   frame()
   no_request()
   local errors = take("s2s_error")
   ok(#errors >= 1 and errors[1].reason == "save_failed", "save_failed reported")
+  eq(#take("s2s_send"), 0, "no s2s_send without a request")
   eq(tenjin.get_s2s_state().pending, 1, "still pending in memory")
   os.execute("chmod 700 '" .. DIR .. "'")
   frame(15)
   one_request()
+  eq(#take("s2s_send"), 1, "reported once it left")
   eq(saved_count("unknown"), 1, "written once the folder works again")
 end)
 
@@ -780,6 +794,677 @@ case("s2s: no transport, nothing sent, nothing lost", function()
   frame(100)
   no_request()
   eq(saved_count("pending"), 1, "kept")
+end)
+
+-- -------------------------------------------------------------------------------------------------------------
+-- 1.1.0: consent
+
+local function usd(product_id)
+  return { product_id = product_id, currency = "USD", price = 1 }
+end
+
+for _, consent in ipairs({ false, "cmp" }) do
+  case("consent " .. tostring(consent) .. " refused: no purchase is taken, no request, no advertising id", function()
+    started(consent)
+    tenjin.set_customer_user_id("42")
+    local id, err = tenjin.purchase_s2s(GOLD)
+    eq(id, nil, "refused")
+    eq(err, "the player did not consent", "reason")
+    frame()
+    tenjin.flush_s2s(true)
+    mock.event("activate")
+    frame(1000)
+    no_request()
+    eq(tenjin.get_advertising_id(), "", "advertising id")
+    eq(take("s2s_error")[1].reason, "no_consent", "reported")
+    eq(tenjin.get_s2s_state().total, 0, "nothing kept")
+    ok(not saved():find("gold", 1, true), "nothing on disk")
+  end)
+end
+
+case("consent true, false, true: the purchase taken with consent waits, the one without is never sent", function()
+  started()
+  tenjin.purchase_s2s(usd("with"))
+  one_request()
+  mock.answer(0, false)
+  frame()
+  tenjin.set_consent(false)
+  frame(1000)
+  mock.event("activate")
+  tenjin.flush_s2s(true)
+  frame()
+  no_request()
+  eq(take("s2s_postponed")[1].reason, "no_consent", "reported")
+  eq(tenjin.purchase_s2s(usd("without")), nil, "refused")
+  tenjin.set_consent(true)
+  frame()
+  eq(one_request().product_id, "with", "sent after the consent is back")
+  mock.answer(200)
+  frame(1000)
+  no_request()
+  eq(tenjin.get_s2s_state().total, 0, "nothing left")
+end)
+
+case("consent withdrawn during a request: its answer counts, the next purchase stays", function()
+  started()
+  tenjin.purchase_s2s(usd("a"))
+  tenjin.purchase_s2s(usd("b"))
+  one_request()
+  tenjin.set_consent(false)
+  mock.answer(200)
+  frame(1000)
+  no_request()
+  local state = tenjin.get_s2s_state()
+  eq(state.total, 1, "b is left")
+  eq(state.pending, 1, "pending")
+end)
+
+case("consent withdrawn drops the forced sends still waiting", function()
+  started()
+  tenjin.purchase_s2s(usd("a"))
+  one_request()
+  mock.answer(500)
+  frame()
+  tenjin.flush_s2s(true)
+  tenjin.set_consent(false)
+  tenjin.set_consent(true)
+  frame(1000)
+  no_request()
+end)
+
+case("a purchase before init is dropped when init brings a refusal", function()
+  launch()
+  ok(tenjin.purchase_s2s(GOLD), "taken, the player was not asked yet")
+  tenjin.init({ consent = false })
+  frame()
+  local dropped = take("s2s_dropped")[1]
+  eq(dropped.reason, "no_consent", "reason")
+  eq(dropped.product_id, "gold 1", "product")
+  tenjin.set_consent(true)
+  frame()
+  no_request()
+  eq(saved(), "tenjin-s2s 1\n", "gone from the disk")
+end)
+
+case("consent over launches: a refusal holds the purchase, a later yes sends it", function()
+  started()
+  tenjin.purchase_s2s(GOLD)
+  one_request()
+  mock.answer(0, false)
+  frame()
+  relaunch()
+  tenjin.init({ consent = false })
+  frame(100)
+  no_request()
+  eq(tenjin.get_s2s_state().pending, 1, "kept")
+  relaunch()
+  tenjin.init({ consent = true })
+  frame()
+  one_request()
+end)
+
+case("consent survives sys.reboot", function()
+  started(false)
+  mock.reboot()
+  listen()
+  eq(tenjin.purchase_s2s(GOLD), nil, "refused before init is called again")
+  tenjin.set_consent(true)
+  ok(tenjin.purchase_s2s(GOLD), "taken")
+  one_request()
+end)
+
+case("set_consent before init: a refusal counts at once, init decides", function()
+  launch()
+  tenjin.set_consent(false)
+  eq(tenjin.purchase_s2s(GOLD), nil, "refused")
+  tenjin.set_consent(true)
+  ok(tenjin.purchase_s2s(GOLD), "taken")
+  frame()
+  no_request()
+  tenjin.init({ consent = true })
+  frame()
+  one_request()
+end)
+
+case("a refusal counts even when the SDK cannot be created", function()
+  mock.sdk({ create_ok = false })
+  launch()
+  tenjin.init({ consent = false })
+  eq(tenjin.purchase_s2s(GOLD), nil, "refused")
+end)
+
+-- -------------------------------------------------------------------------------------------------------------
+-- 1.1.0: a purchase that may be recorded is not sent again
+
+case("s2s: by default an unknown purchase is never sent again on its own", function()
+  for _, answer in ipairs({ { 503, true }, { 0, true } }) do
+    started()
+    tenjin.purchase_s2s(GOLD)
+    one_request()
+    mock.answer(answer[1], answer[2])
+    frame()
+
+    for _ = 1, 2 do
+      relaunch()
+      tenjin.init({ consent = true })
+      frame(100)
+      eq(#take("s2s_resend"), 0, "no resend")
+      no_request()
+      eq(tenjin.get_s2s_state().unknown, 1, "kept as unknown")
+    end
+
+    tenjin.flush_s2s(true)
+    frame()
+    one_request()
+    mock.answer(200)
+    frame()
+    quit()
+  end
+end)
+
+case("s2s: 200 and then the file cannot be written: no second request after a crash", function()
+  started()
+  tenjin.purchase_s2s(GOLD)
+  one_request()
+  mock.break_storage(true)
+  mock.answer(200)
+  frame()
+  eq(take("s2s_error")[1].reason, "save_failed", "reported")
+  eq(tenjin.get_s2s_state().total, 0, "settled in memory")
+  crash()
+  mock.break_storage(false)
+  eq(saved_count("unknown"), 1, "the file still has it, as unknown")
+  launch()
+  tenjin.init({ consent = true })
+  frame(100)
+  no_request()
+end)
+
+case("s2s: 200 and then the file cannot be written: written later in the same session", function()
+  started()
+  tenjin.purchase_s2s(GOLD)
+  one_request()
+  mock.break_storage(true)
+  mock.answer(200)
+  frame()
+  mock.break_storage(false)
+  frame(15)
+  eq(saved(), "tenjin-s2s 1\n", "removed from the file")
+end)
+
+case("s2s: the app killed at every step", function()
+  -- after the purchase, before init
+  launch()
+  tenjin.purchase_s2s(GOLD)
+  crash()
+  eq(saved_count("pending"), 1, "taken")
+  -- after the mark, the request may have left
+  launch()
+  tenjin.init({ consent = true })
+  frame()
+  one_request()
+  crash()
+  eq(saved_count("unknown"), 1, "in flight")
+  launch()
+  tenjin.init({ consent = true })
+  frame(100)
+  no_request()
+  -- a forced send with no connection, then killed: still unknown
+  tenjin.flush_s2s(true)
+  frame()
+  one_request()
+  mock.answer(0, false)
+  frame()
+  crash()
+  eq(saved_count("unknown"), 1, "after a forced send")
+  -- after the answer
+  launch()
+  tenjin.init({ consent = true })
+  tenjin.flush_s2s(true)
+  frame()
+  one_request()
+  mock.answer(200)
+  frame()
+  crash()
+  eq(saved(), "tenjin-s2s 1\n", "after 200")
+end)
+
+case("s2s: closing the app before the request left keeps the purchase pending", function()
+  mock.sdk({ cut_unsent = true })
+  started()
+  tenjin.purchase_s2s(GOLD)
+  one_request()
+  quit()
+  eq(saved_count("pending"), 1, "pending")
+  launch()
+  tenjin.init({ consent = true })
+  frame()
+  one_request()
+end)
+
+case("s2s: an answer that came in the last frame is saved on closing", function()
+  started()
+  tenjin.purchase_s2s(GOLD)
+  one_request()
+  mock.answer(200)
+  quit()
+  eq(saved(), "tenjin-s2s 1\n", "settled")
+end)
+
+case("s2s: every status", function()
+  local outcomes = {
+    [200] = "accepted", [201] = "accepted", [204] = "accepted",
+    [301] = "stopped", [400] = "rejected", [401] = "stopped", [403] = "stopped", [404] = "stopped",
+    [408] = "retry", [413] = "rejected", [414] = "rejected", [422] = "rejected", [429] = "retry",
+    [500] = "unknown", [502] = "unknown", [503] = "unknown", [504] = "unknown",
+  }
+  local left = { accepted = { 0, 0 }, rejected = { 0, 0 }, retry = { 1, 0 }, stopped = { 1, 0 }, unknown = { 0, 1 } }
+
+  for status, outcome in pairs(outcomes) do
+    started()
+    tenjin.purchase_s2s(GOLD)
+    one_request()
+    mock.answer(status)
+    frame()
+    eq(take("s2s_result")[1].outcome, outcome, "outcome of " .. status)
+    local state = tenjin.get_s2s_state()
+    eq(state.pending, left[outcome][1], "pending after " .. status)
+    eq(state.unknown, left[outcome][2], "unknown after " .. status)
+    eq(state.paused, outcome == "stopped", "paused after " .. status)
+    quit()
+    os.remove(queue_path())
+  end
+end)
+
+-- -------------------------------------------------------------------------------------------------------------
+-- 1.1.0: the file
+
+for name, broken in pairs({
+  open = { function() os.execute("mkdir '" .. queue_path() .. ".tmp'") end,
+    function() os.execute("rmdir '" .. queue_path() .. ".tmp'") end },
+  rename = { function() mock.break_storage(true) end, function() mock.break_storage(false) end },
+}) do
+  case("s2s: a purchase that cannot be saved is refused (" .. name .. ")", function()
+    started()
+    broken[1]()
+    local id, err = tenjin.purchase_s2s(GOLD)
+    eq(id, nil, "no id")
+    ok(err:find("can't", 1, true), "reason: " .. tostring(err))
+    frame()
+    no_request()
+    eq(tenjin.get_s2s_state().total, 0, "not in the queue")
+    eq(#take("s2s_queued"), 0, "not reported as queued")
+    eq(#take("s2s_send"), 0, "nor as sent")
+    local errors = take("s2s_error")
+    eq(#errors, 1, "one error")
+    eq(errors[1].reason, "save_failed", "reason")
+    eq(errors[1].product_id, "gold 1", "product")
+    broken[2]()
+    ok(tenjin.purchase_s2s(GOLD), "the call again takes it")
+    frame()
+    eq(tenjin.get_s2s_state().total, 1, "once")
+    one_request()
+    mock.answer(200)
+    frame(100)
+    no_request()
+  end)
+end
+
+case("s2s: a failed purchase leaves the others as they were", function()
+  launch()
+  tenjin.purchase_s2s(usd("a"))
+  local before = saved()
+  mock.break_storage(true)
+  eq(tenjin.purchase_s2s(usd("b")), nil, "refused")
+  mock.break_storage(false)
+  eq(saved(), before, "the file")
+  eq(tenjin.get_s2s_state().total, 1, "the queue")
+end)
+
+case("s2s: a queue that cannot be read is not overwritten", function()
+  launch()
+  tenjin.purchase_s2s(usd("old"))
+  quit()
+  local before = saved()
+  os.execute("chmod 000 '" .. queue_path() .. "'")
+  launch()
+  tenjin.init({ consent = true })
+  local id, err = tenjin.purchase_s2s(usd("new"))
+  eq(id, nil, "refused")
+  ok(err:find("can't open", 1, true), "reason: " .. tostring(err))
+  frame()
+  frame(20)
+  eq(#take("s2s_error"), 1, "reported once")
+  no_request()
+  os.execute("chmod 600 '" .. queue_path() .. "'")
+  eq(saved(), before, "the file is as it was")
+  frame(20)
+  eq(one_request().product_id, "old", "read again after a pause")
+  mock.answer(200)
+  frame()
+  ok(tenjin.purchase_s2s(usd("new")), "taken now")
+end)
+
+case("s2s: a directory in place of the file: a read error, not an empty queue", function()
+  os.execute("mkdir '" .. queue_path() .. "'")
+  launch()
+  eq(tenjin.purchase_s2s(GOLD), nil, "refused")
+  frame()
+  eq(take("s2s_error")[1].reason, "load_failed", "reported")
+  os.execute("rmdir '" .. queue_path() .. "'")
+end)
+
+case("s2s: an unfinished write does not touch the queue", function()
+  launch()
+  tenjin.purchase_s2s(GOLD)
+  quit()
+  mock.write(queue_path() .. ".tmp", "tenjin-s2s 1\nid=ha")
+  launch()
+  frame()
+  eq(#take("s2s_error"), 0, "no error")
+  eq(tenjin.get_s2s_state().total, 1, "the purchase is there")
+end)
+
+case("s2s: an empty file is reported", function()
+  mock.write(queue_path(), "")
+  launch()
+  frame()
+  eq(take("s2s_error")[1].reason, "load_failed", "reported")
+  ok(tenjin.purchase_s2s(GOLD), "the queue works")
+end)
+
+case("s2s: the file of 1.0", function()
+  local wall = mock.wall()
+  local line = "id=%s&created=" .. wall .. "&product_id=%s&currency=RUB&quantity=1&price=99.5&customer_user_id=42"
+    .. "&status=%s&attempts=%d&resent=%d&error=\n"
+  local file = "tenjin-s2s 1\n" .. line:format("a", "pending", "pending", 0, 0)
+    .. line:format("b", "unknown", "unknown", 1, 0) .. line:format("c", "resent", "unknown", 2, 1)
+
+  mock.write(queue_path(), file)
+  launch()
+  tenjin.init({ consent = true })
+  frame()
+  local request = one_request()
+  eq(request.product_id, "pending", "the pending one goes")
+  eq(request.price, "99.5", "price")
+  eq(request.customer_user_id, "42", "customer")
+  mock.answer(200)
+  frame(1000)
+  no_request()
+  eq(tenjin.get_s2s_state().unknown, 2, "the unknown ones wait for flush_s2s(true)")
+  quit()
+
+  mock.write(queue_path(), file)
+  launch({ ["tenjin.s2s_retry_unknown"] = "1" })
+  tenjin.init({ consent = true })
+  frame()
+  one_request()
+  mock.answer(200)
+  frame()
+  eq(one_request().product_id, "unknown", "with the setting as in 1.0")
+  mock.answer(200)
+  frame(1000)
+  no_request()
+  quit()
+
+  mock.write(queue_path(), file)
+  launch({ ["tenjin.s2s_retry_unknown"] = "0" })
+  tenjin.init({ consent = false })
+  frame()
+  eq(#take("s2s_dropped"), 3, "no consent on record: a refusal drops them")
+end)
+
+case("s2s: broken numbers in the file", function()
+  local wall = mock.wall()
+
+  for _, fields in ipairs({ "created=-9223372036854775808", "created=9223372036854775807", "created=" .. wall .. "x",
+    "created=" .. wall .. "&attempts=99999999999", "created=" .. wall .. "&attempts=-1",
+    "created=" .. wall .. "&price=nan", "created=" .. wall .. "&price=inf", "created=" .. wall .. "&product_id=%" }) do
+    mock.write(queue_path(), "tenjin-s2s 1\nid=a&product_id=p&currency=USD&quantity=1&price=1&status=pending&" .. fields .. "\n")
+    launch()
+    frame()
+    eq(tenjin.get_s2s_state().total, 0, fields)
+    eq(take("s2s_error")[1].reason, "load_failed", fields)
+    quit()
+  end
+end)
+
+case("s2s: a purchase saved while the clock was ahead still expires", function()
+  mock.write(queue_path(), "tenjin-s2s 1\nid=a&created=" .. mock.wall() + 400 * 86400
+    .. "&product_id=p&currency=USD&quantity=1&price=1&status=pending\n")
+  launch()
+  frame()
+  eq(tenjin.get_s2s_state().total, 1, "kept")
+  frame(7 * 86400 + 1)
+  eq(#take("s2s_expired"), 1, "expired in 7 days")
+end)
+
+case("s2s: a full queue gives up its oldest unknown purchase for a new one", function()
+  started()
+
+  for i = 1, 2 do
+    tenjin.purchase_s2s(usd("u" .. i))
+    one_request()
+    mock.answer(500)
+    frame()
+  end
+
+  for i = 1, 48 do
+    ok(tenjin.purchase_s2s(usd("p" .. i)), "accepted " .. i)
+  end
+
+  one_request() -- p1 is in flight and marked unknown: not the one to drop
+  local before = saved()
+  mock.break_storage(true)
+  eq(tenjin.purchase_s2s(usd("x")), nil, "not saved")
+  mock.break_storage(false)
+  eq(saved(), before, "nothing dropped for a purchase that was not saved")
+  frame()
+  eq(#take("s2s_dropped"), 0, "nor reported")
+
+  for i = 1, 2 do
+    ok(tenjin.purchase_s2s(usd("n" .. i)), "accepted")
+  end
+
+  frame()
+  local dropped = take("s2s_dropped")
+  eq(#dropped, 2, "dropped")
+  eq(dropped[1].product_id, "u1", "oldest first")
+  eq(dropped[1].reason, "queue_overflow", "reason")
+  local id, err = tenjin.purchase_s2s(GOLD)
+  eq(id, nil, "nothing left to drop")
+  eq(err, "the S2S queue is full", "reason")
+  eq(tenjin.get_s2s_state().total, 50, "size")
+end)
+
+-- -------------------------------------------------------------------------------------------------------------
+-- 1.1.0: flush_s2s
+
+case("flush_s2s takes a boolean or nothing", function()
+  started()
+  tenjin.purchase_s2s(GOLD)
+  one_request()
+  mock.answer(500)
+  frame()
+
+  for _, value in ipairs({ "false", "true", 0, 1, {}, print }) do
+    raises(function() tenjin.flush_s2s(value) end, "force must be a boolean or nil")
+  end
+
+  frame()
+  no_request()
+  tenjin.flush_s2s()
+  tenjin.flush_s2s(nil)
+  tenjin.flush_s2s(false)
+  frame()
+  no_request()
+  tenjin.flush_s2s(true)
+  frame()
+  one_request()
+end)
+
+case("flush_s2s(true) is for the purchases unknown at the call", function()
+  started()
+  tenjin.purchase_s2s(usd("A"))
+  one_request()
+  mock.answer(503)
+  frame()
+  tenjin.flush_s2s(true)
+  frame()
+  eq(one_request().product_id, "A", "forced")
+  tenjin.purchase_s2s(usd("B"))
+  mock.answer(200)
+  frame()
+  eq(one_request().product_id, "B", "new, first time")
+  mock.answer(503)
+  frame(1000)
+  no_request()
+  eq(tenjin.get_s2s_state().unknown, 1, "B waits for a call of its own")
+end)
+
+case("flush_s2s(true) again during a request", function()
+  started()
+
+  for _, name in ipairs({ "A", "B" }) do
+    tenjin.purchase_s2s(usd(name))
+    one_request()
+    mock.answer(503)
+    frame()
+  end
+
+  tenjin.flush_s2s(true)
+  frame()
+  eq(one_request().product_id, "A", "A leaves")
+  tenjin.flush_s2s(true)
+  tenjin.flush_s2s(true)
+  no_request()
+  mock.answer(503)
+  frame()
+  eq(one_request().product_id, "B", "B once")
+  mock.answer(503)
+  frame(1000)
+  no_request()
+end)
+
+case("a forced send that could not be saved goes out later, once", function()
+  started()
+  tenjin.purchase_s2s(GOLD)
+  one_request()
+  mock.answer(503)
+  frame()
+  tenjin.flush_s2s(true)
+  mock.break_storage(true)
+  frame()
+  no_request()
+  eq(tenjin.get_s2s_state().unknown, 1, "still unknown")
+  mock.break_storage(false)
+  frame(15)
+  one_request()
+  mock.answer(503)
+  frame(1000)
+  no_request()
+end)
+
+-- -------------------------------------------------------------------------------------------------------------
+-- 1.1.0: answers, logs, numbers
+
+case("the SDK key and the ids of the player stay out of the log and the listener", function()
+  launch({ ["tenjin.sdk_key"] = "SECRETKEY1" })
+  mock.sdk({ installation_id = "inst-secret-1", advertising_id = "gaid-secret-1" })
+  tenjin.set_customer_user_id("mail@example.com")
+  tenjin.init({ consent = true })
+  tenjin.purchase_s2s(GOLD)
+  one_request()
+  mock.answer(400, true, "bad request /v0/purchase?api_key=SECRETKEY1&analytics_installation_id=inst-secret-1"
+    .. "&advertising_id=gaid-secret-1&customer_user_id=mail%40example.com (mail@example.com)")
+  frame()
+  local text = table.concat(mock.logs(), "\n")
+
+  for _, item in ipairs(events) do
+    for _, value in pairs(item.data) do
+      text = text .. "\n" .. tostring(value)
+    end
+  end
+
+  for _, secret in ipairs({ "SECRETKEY1", "inst-secret-1", "gaid-secret-1", "example.com" }) do
+    ok(not text:find(secret, 1, true), secret .. " leaked")
+  end
+
+  ok(text:find("api_key=***", 1, true), "the rest of the answer is there")
+end)
+
+case("redact", function()
+  eq(mock.redact("id 42, 1429, x42", "42"), "id ***, 1429, x42", "a short secret only as a word")
+  eq(mock.redact("xSECRETKEY1y", "SECRETKEY1"), "x***y", "a long one anywhere")
+  eq(mock.redact("a", ""), "a", "an empty one")
+end)
+
+case("answers of the server", function()
+  local function parse_answer(data, complete, status, body)
+    local got_complete, got_status, got_body = mock.parse_answer(data)
+    eq(got_complete, complete, "complete: " .. data)
+    eq(got_status, status, "status: " .. data)
+    eq(got_body, body or "", "body: " .. data)
+  end
+
+  parse_answer("", false, 0)
+  parse_answer("HTTP/1.1 20", false, 0)
+  parse_answer("HTTP/1.1 200", false, 200)
+  parse_answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n", false, 200)
+  parse_answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no", false, 200, "o")
+  parse_answer("HTTP/1.1 200 OK\r\ncontent-LENGTH:2\r\n\r\nok", true, 200, "ok")
+  parse_answer("HTTP/1.1 200 OK\r\nX-Content-Length: 2\r\n\r\nok", false, 200, "ok")
+  parse_answer("HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\nok", false, 200, "ok")
+  parse_answer("HTTP/1.1 204 No Content\r\n\r\n", true, 204)
+  parse_answer("HTTP/1.1 100 Continue\r\n\r\n", false, 0)
+  parse_answer("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 503 No\r\nContent-Length: 0\r\n\r\n", true, 503)
+  parse_answer("<html>200</html>", false, 0)
+  parse_answer("HTTP/1.1 2x0 OK\r\n\r\n", false, 0)
+end)
+
+case("s2s: prices", function()
+  started()
+
+  for _, item in ipairs({ { 0.99, "0.99" }, { 99, "99" }, { 0.1 + 0.2, "0.3" }, { 1234567.89, "1234567.89" },
+    { 0, "0" }, { 1e9, "1000000000" }, { 0.07, "0.07" } }) do
+    tenjin.purchase_s2s({ product_id = "p", currency = "USD", price = item[1] })
+    eq(one_request().price, item[2], "price")
+    mock.answer(200)
+    frame()
+  end
+end)
+
+case("s2s: a locale with a decimal comma", function()
+  if not mock.locale("de_DE.utf8") then
+    print("  (no de_DE.utf8 locale, the decimal comma is not checked)")
+    return
+  end
+
+  launch()
+  tenjin.purchase_s2s(GOLD)
+  ok(saved():find("price=0.98999999999999999&", 1, true), "the file")
+  quit()
+  launch()
+  tenjin.init({ consent = true })
+  frame()
+  eq(one_request().price, "0.99", "the request")
+end)
+
+case("s2s: iOS sends the identifier for vendor", function()
+  mock.sdk({ vendor_id = "VENDOR-1" })
+  started()
+  tenjin.purchase_s2s(GOLD)
+  eq(one_request().developer_device_id, "VENDOR-1", "developer_device_id")
+end)
+
+case("a warning when the server certificate is not checked", function()
+  launch()
+  tenjin.init({ consent = true })
+  ok(find_log(mock.logs(), "network.ssl_certificates is empty"), "warned")
+  quit()
+  launch({ ["network.ssl_certificates"] = "/builtins/ca-certificates/cacert.pem" })
+  tenjin.init({ consent = true })
+  ok(not find_log(mock.logs(), "ssl_certificates"), "no warning")
 end)
 
 function M.run(print, dir)

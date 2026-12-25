@@ -1,6 +1,6 @@
 [project]
 title = defold-tenjin
-version = 1.0.1
+version = 1.1.0
 
 [bootstrap]
 main_collection = /example/example.collectionc
@@ -29,3 +29,7 @@ include_dirs = tenjin
 sdk_key =
 app_store = googleplay
 cache_events = 1
+s2s_retry_unknown = 0
+
+[network]
+ssl_certificates = /builtins/ca-certificates/cacert.pem

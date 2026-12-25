@@ -12,10 +12,10 @@
 #include <dmsdk/sdk.h>
 #include <dmsdk/dlib/log.h>
 
-#include <stdio.h>
 #include <sys/sysctl.h>
 
 #include "platform.h"
+#include "s2s.h"
 
 namespace dmTenjin
 {
@@ -127,10 +127,9 @@ void BridgePurchase(const StorePurchase& p)
     @autoreleasepool
     {
         // %.14g with a fixed decimal point: the price the game passed, not its binary double
-        char text[64];
-        snprintf(text, sizeof(text), "%.14g", p.price);
+        std::string text = FormatPrice(p.price);
         NSDictionary* locale = @{NSLocaleDecimalSeparator : @"."};
-        NSDecimalNumber* price = [NSDecimalNumber decimalNumberWithString:[NSString stringWithUTF8String:text]
+        NSDecimalNumber* price = [NSDecimalNumber decimalNumberWithString:[NSString stringWithUTF8String:text.c_str()]
                                                                    locale:locale];
         NSString* product = ToString(p.product_id);
         NSString* currency = ToString(p.currency);
@@ -193,6 +192,8 @@ void BridgeGetDeviceInfo(DeviceInfo* info)
         info->bundle_id = FromString([bundle bundleIdentifier]);
         info->os_version = FromString([[UIDevice currentDevice] systemVersion]);
         info->os_version_release = info->os_version;
+        // Tenjin requires it in S2S requests from iOS; it leaves the device only in them, so only with consent
+        info->vendor_id = FromString([[[UIDevice currentDevice] identifierForVendor] UUIDString]);
         info->app_version = FromString([bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
 
         NSString* language = [[NSLocale preferredLanguages] firstObject];

@@ -47,7 +47,7 @@
 namespace dmTenjin
 {
 
-static const char* VERSION = "1.0.1";
+static const char* VERSION = "1.1.0";
 static const char* S2S_URL = "https://track.tenjin.com/v0/purchase";
 static const size_t MAX_BUFFERED_CALLS = 100;
 static const size_t MAX_KEPT_REPORTS = 100;
@@ -85,9 +85,13 @@ struct Context
     bool initialized;
     bool transport_ready;
     bool queue_loaded;
+    double load_after;
+    bool load_reported;
+    bool retry_unknown;
+    bool check_certificates;
+    // What the answer must not carry into the log and the listener
+    std::vector<std::string> secrets;
 
-    Consent consent;
-    bool opted_in;
     bool has_dma;
     bool dma_personalization;
     bool dma_user_data;
@@ -101,8 +105,10 @@ struct Context
         , initialized(false)
         , transport_ready(false)
         , queue_loaded(false)
-        , consent(CONSENT_OUT)
-        , opted_in(false)
+        , load_after(0)
+        , load_reported(false)
+        , retry_unknown(false)
+        , check_certificates(false)
         , has_dma(false)
         , dma_personalization(false)
         , dma_user_data(false)
@@ -130,6 +136,62 @@ static int64_t WallTime()
 // ---------------------------------------------------------------------------------------------------------------
 // S2S pump and listener
 
+// The saved queue, once per process: after sys.reboot the queue in memory is the newest. While the file cannot be
+// read nothing is written over it and no purchase is taken; the next try comes after a pause, or now
+static bool LoadQueue(bool now_or_never, std::string* error)
+{
+    Context* c = g_Context;
+
+    if (c->queue_loaded)
+        return true;
+
+    if (!now_or_never && Now() < c->load_after)
+        return false;
+
+    std::string data;
+    LoadResult result = StorageLoad(&data, error);
+
+    if (result == LOAD_FAILED)
+    {
+        c->load_after = Now() + S2S_BACKOFF_MIN;
+
+        if (!c->load_reported)
+        {
+            c->load_reported = true;
+            c->queue.OnLoadFailed(*error);
+        }
+
+        return false;
+    }
+
+    c->queue_loaded = true;
+
+    if (result == LOAD_OK)
+    {
+        c->queue.Load(data, WallTime(), c->retry_unknown);
+
+        // Purchases taken before 1.1.0 or before the player was asked follow the answer given since
+        c->queue.SetPermission(c->queue.GetPermission(), Now());
+    }
+
+    return true;
+}
+
+static void TakeAnswer(Answer* answer, double now)
+{
+    Redact(&answer->body, g_Context->secrets);
+    g_Context->queue.OnResult(answer->id, answer->status, answer->sent, answer->body, now);
+}
+
+static void SaveQueue(double now)
+{
+    std::string data;
+    std::string error;
+
+    if (g_Context->queue.TakeSave(now, &data) && !StorageSave(data, &error))
+        g_Context->queue.OnSaveFailed(error, now);
+}
+
 static void Pump()
 {
     Context* c = g_Context;
@@ -137,7 +199,12 @@ static void Pump()
     Answer answer;
 
     while (TransportPoll(&answer))
-        c->queue.OnResult(answer.id, answer.status, answer.sent, answer.body, now);
+        TakeAnswer(&answer, now);
+
+    std::string error;
+
+    if (!LoadQueue(false, &error))
+        return;
 
     c->queue.Tick(WallTime(), now);
 
@@ -145,8 +212,8 @@ static void Pump()
     {
         Identity identity;
         identity.installation_id = BridgeGetInstallationId();
-        bool ads_allowed = c->consent == CONSENT_IN || (c->consent == CONSENT_CMP && c->opted_in);
-        identity.advertising_id = ads_allowed ? BridgeGetAdvertisingId() : "";
+        identity.advertising_id = BridgeGetAdvertisingId();
+        identity.vendor_id = c->device.vendor_id;
         identity.bundle_id = c->device.bundle_id;
         identity.platform = c->device.platform;
         identity.os_version = c->device.os_version;
@@ -160,24 +227,25 @@ static void Pump()
 
         if (c->queue.StartSend(identity, now, &request, &save))
         {
-            std::string error;
-
             if (StorageSave(save, &error))
+            {
+                c->secrets.clear();
+                c->secrets.push_back(c->settings.sdk_key);
+                c->secrets.push_back(identity.installation_id);
+                c->secrets.push_back(identity.advertising_id);
+                c->secrets.push_back(identity.vendor_id);
+                c->secrets.push_back(request.customer_user_id);
+                c->queue.ConfirmSend(request.id);
                 TransportSend(request.id, "api_key=" + UrlEncode(c->settings.sdk_key) + "&" + request.query);
+            }
             else
+            {
                 c->queue.AbortSend(request.id, error, now);
+            }
         }
     }
 
-    std::string data;
-
-    if (c->queue.TakeSave(now, &data))
-    {
-        std::string error;
-
-        if (!StorageSave(data, &error))
-            c->queue.OnSaveFailed(error, now);
-    }
+    SaveQueue(now);
 }
 
 static void LogReport(const Report& report)
@@ -206,7 +274,7 @@ static void LogReport(const Report& report)
     }
 
     // dmLog* expand to a block: braces keep if/else intact
-    if (report.event == "s2s_error" || report.event == "s2s_expired")
+    if (report.event == "s2s_error" || report.event == "s2s_expired" || report.event == "s2s_dropped")
     {
         dmLogWarning("%s", line.c_str());
     }
@@ -236,21 +304,26 @@ static void PushReport(lua_State* L, const Report& report)
     }
 }
 
+static void LogReports()
+{
+    Report report;
+
+    while (g_Context->queue.TakeReport(&report))
+    {
+        LogReport(report);
+        g_Context->reports.push_back(report);
+
+        if (g_Context->reports.size() > MAX_KEPT_REPORTS)
+            g_Context->reports.pop_front();
+    }
+}
+
 // Reports wait for a listener (at most MAX_KEPT_REPORTS), so the ones from the saved queue reach a listener set
 // in the first script init
 static void DispatchReports()
 {
     Context* c = g_Context;
-    Report report;
-
-    while (c->queue.TakeReport(&report))
-    {
-        LogReport(report);
-        c->reports.push_back(report);
-
-        if (c->reports.size() > MAX_KEPT_REPORTS)
-            c->reports.pop_front();
-    }
+    LogReports();
 
     while (!c->reports.empty() && c->listener && dmScript::IsCallbackValid(c->listener))
     {
@@ -431,6 +504,20 @@ static std::string UserAgent(const DeviceInfo& device)
            "; " + device.device_model + ")";
 }
 
+// A "no" of the game counts at once, even when the SDK is not there; a "yes" is what the SDK made of it
+static void ApplyConsent(Consent consent)
+{
+    Queue* queue = &g_Context->queue;
+
+    if (consent == CONSENT_OUT)
+        queue->SetPermission(PERMISSION_DENIED, Now());
+    else if (!g_Context->created)
+        queue->SetPermission(PERMISSION_UNKNOWN, Now());
+
+    if (g_Context->created)
+        queue->SetPermission(BridgeSetConsent(consent) ? PERMISSION_ALLOWED : PERMISSION_DENIED, Now());
+}
+
 static bool InitImpl(lua_State* L, Consent consent, ErrorText error)
 {
     Context* c = g_Context;
@@ -446,6 +533,7 @@ static bool InitImpl(lua_State* L, Consent consent, ErrorText error)
         if (!BridgeCreate(c->settings))
         {
             dmLogError("the Tenjin SDK is not available");
+            ApplyConsent(consent);
             lua_pushboolean(L, 0);
             return true;
         }
@@ -453,6 +541,12 @@ static bool InitImpl(lua_State* L, Consent consent, ErrorText error)
         c->created = true;
         BridgeGetDeviceInfo(&c->device);
         c->transport_ready = TransportInit(c->s2s_url, UserAgent(c->device));
+
+        if (!c->check_certificates)
+        {
+            dmLogWarning("network.ssl_certificates is empty in game.project: S2S purchases go out without checking the "
+                         "server certificate");
+        }
     }
 
     if (c->has_customer)
@@ -461,8 +555,7 @@ static bool InitImpl(lua_State* L, Consent consent, ErrorText error)
     if (c->has_dma)
         BridgeSetGoogleDma(c->dma_personalization, c->dma_user_data);
 
-    c->consent = consent;
-    c->opted_in = BridgeSetConsent(consent);
+    ApplyConsent(consent);
     BridgeConnect();
 
     bool first = !c->initialized;
@@ -515,12 +608,8 @@ static int SetConsent(lua_State* L)
     if (!ReadConsent(L, 1, &consent, error, "set_consent"))
         return luaL_error(L, "%s", error);
 
-    Context* c = g_Context;
-    c->consent = consent;
-
-    if (c->initialized)
-        c->opted_in = BridgeSetConsent(consent);
-
+    // Before init a "yes" waits for init, which brings a consent of its own
+    ApplyConsent(consent);
     return 0;
 }
 
@@ -675,19 +764,27 @@ static bool PurchaseS2SImpl(lua_State* L, ErrorText error)
 
     std::string id;
     std::string reason;
+    std::string save;
 
-    if (c->queue.Push(purchase, WallTime(), Now(), &id, &reason))
+    // On disk before the call returns: the purchase must survive the app dying right after it. Not saved means not
+    // taken, so the game may call again without making a second purchase
+    bool ok = LoadQueue(true, &reason) && c->queue.Push(purchase, WallTime(), &id, &save, &reason);
+
+    if (ok && StorageSave(save, &reason))
     {
+        c->queue.CommitPush(Now());
         lua_pushlstring(L, id.data(), id.size());
         lua_pushnil(L);
     }
     else
     {
+        if (ok)
+            c->queue.AbortPush(reason);
+
         lua_pushnil(L);
         lua_pushlstring(L, reason.data(), reason.size());
     }
 
-    // Written now, not at the next frame: the purchase must survive the app dying right after this call
     Pump();
     return true;
 }
@@ -737,7 +834,7 @@ static int GetInstallationId(lua_State* L)
 static int GetAdvertisingId(lua_State* L)
 {
     DM_LUA_STACK_CHECK(L, 1);
-    std::string id = g_Context->created ? BridgeGetAdvertisingId() : std::string();
+    std::string id = g_Context->queue.GetPermission() == PERMISSION_ALLOWED ? BridgeGetAdvertisingId() : std::string();
     lua_pushlstring(L, id.data(), id.size());
     return 1;
 }
@@ -762,7 +859,10 @@ static int GetS2SState(lua_State* L)
 
 static int FlushS2S(lua_State* L)
 {
-    DM_LUA_STACK_CHECK(L, 0);
+    // Force can double revenue: "false" and 0 are true in Lua and must not pass for it
+    if (!lua_isnoneornil(L, 1) && lua_type(L, 1) != LUA_TBOOLEAN)
+        return luaL_error(L, "tenjin.flush_s2s: force must be a boolean or nil");
+
     g_Context->queue.Flush(lua_toboolean(L, 1) != 0, Now());
     return 0;
 }
@@ -824,6 +924,8 @@ static dmExtension::Result AppInitializeTenjin(dmExtension::AppParams* params)
     g_Context->settings.sdk_key = dmConfigFile::GetString(config, "tenjin.sdk_key", "");
     g_Context->settings.app_store = dmConfigFile::GetString(config, "tenjin.app_store", "googleplay");
     g_Context->settings.cache_events = dmConfigFile::GetInt(config, "tenjin.cache_events", 1) != 0;
+    g_Context->retry_unknown = dmConfigFile::GetInt(config, "tenjin.s2s_retry_unknown", 0) != 0;
+    g_Context->check_certificates = dmConfigFile::GetString(config, "network.ssl_certificates", "")[0] != 0;
     g_Context->title = dmConfigFile::GetString(config, "project.title", "defold");
     g_Context->s2s_url = S2S_URL;
 
@@ -846,15 +948,11 @@ static dmExtension::Result InitializeTenjin(dmExtension::Params* params)
     using namespace dmTenjin;
     LuaInit(params->m_L);
 
-    // Once per process: after sys.reboot the queue in memory is the newest
     if (!g_Context->queue_loaded)
     {
-        g_Context->queue_loaded = true;
+        std::string error;
         StorageSetPath(DefaultStoragePath(params->m_L));
-        std::string data;
-
-        if (StorageLoad(&data))
-            g_Context->queue.Load(data, WallTime());
+        LoadQueue(true, &error);
     }
 
     return dmExtension::RESULT_OK;
@@ -926,7 +1024,19 @@ static dmExtension::Result FinalizeTenjin(dmExtension::Params* params)
 static dmExtension::Result AppFinalizeTenjin(dmExtension::AppParams* params)
 {
     (void)params;
-    dmTenjin::TransportFinal();
+    using namespace dmTenjin;
+    std::vector<Answer> answers;
+    TransportFinal(&answers);
+
+    // A request cut before it left goes back to pending, one that was answered in the last frame is settled
+    for (size_t i = 0; i < answers.size(); ++i)
+        TakeAnswer(&answers[i], Now());
+
+    // Past any pause after a failed write: there is no later
+    if (g_Context->queue_loaded)
+        SaveQueue(Now() + S2S_BACKOFF_MAX);
+
+    LogReports();
     delete dmTenjin::g_Context;
     dmTenjin::g_Context = 0;
     return dmExtension::RESULT_OK;

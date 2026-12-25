@@ -57,8 +57,14 @@ enum Result
     RESULT_UNKNOWN = -1000,
 };
 
+// mock.break_storage("rename"): the replace fails with everything before it done
+extern bool g_HostRenameFails;
+
 inline Result Rename(const char* dst, const char* src)
 {
+    if (g_HostRenameFails)
+        return RESULT_UNKNOWN;
+
     return rename(src, dst) == 0 ? RESULT_OK : RESULT_UNKNOWN;
 }
 

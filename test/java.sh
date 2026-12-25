@@ -4,7 +4,10 @@
 #
 #   test/java.sh
 #
-# Needs javac, javap, curl, unzip and an Android SDK platform (ANDROID_JAR, default: the newest in
+# Then test/java/TenjinBridgeTest.java runs the bridge on a JVM over stand-ins of the SDK and Android
+# (test/java/stubs): the advertising id and the consent.
+#
+# Needs java, javac, javap, curl, unzip and an Android SDK platform (ANDROID_JAR, default: the newest in
 # ~/Android/Sdk/platforms). The AARs are downloaded once into WORK (/var/tmp/tenjin-test by default).
 
 set -euo pipefail
@@ -69,3 +72,10 @@ grep -q 'class com.maningame.tenjin.TenjinBridge' tenjin/manifests/android/tenji
 
 [ "$JNI_OK" = 1 ] || exit 1
 echo "ok  $COUNT JNI methods match the class"
+
+STUBS="$WORK/stubs"
+rm -rf "$STUBS"
+mkdir -p "$STUBS"
+javac -nowarn -encoding UTF-8 --release 8 -Xlint:-options -d "$STUBS" $(find test/java -name '*.java') \
+  tenjin/src/java/com/maningame/tenjin/TenjinBridge.java
+java -cp "$STUBS" TenjinBridgeTest

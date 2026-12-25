@@ -16,6 +16,7 @@ namespace dmTenjin
 
 static std::string g_InstallationId;
 static bool g_Created = false;
+static bool g_OptedIn = false;
 
 bool BridgeCreate(const SdkSettings& settings)
 {
@@ -43,7 +44,8 @@ void BridgeSetGoogleDma(bool ad_personalization, bool ad_user_data)
 bool BridgeSetConsent(Consent consent)
 {
     dmLogInfo("fake sdk: consent %d", (int)consent);
-    return consent == CONSENT_IN;
+    g_OptedIn = consent == CONSENT_IN;
+    return g_OptedIn;
 }
 
 void BridgeConnect()
@@ -75,7 +77,7 @@ std::string BridgeGetInstallationId()
 
 std::string BridgeGetAdvertisingId()
 {
-    return g_Created ? "00000000-0000-4000-8000-0000000000aa" : "";
+    return g_Created && g_OptedIn ? "00000000-0000-4000-8000-0000000000aa" : "";
 }
 
 void BridgeGetDeviceInfo(DeviceInfo* info)

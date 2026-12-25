@@ -3,6 +3,7 @@
 // module: launches, time, SDK ids, server answers, app events. Built by test/host.sh as tenjin_host.so.
 #include "host_sdk.h"
 
+#include <locale.h>
 #include <stdarg.h>
 #include <string.h>
 #include <deque>
@@ -11,6 +12,7 @@
 #include <vector>
 
 #include "../../tenjin/src/platform.h"
+#include "../../tenjin/src/s2s.h"
 
 #if defined(TENJIN_HOST_LEGACY)
 extern HostExtension g_HostExtension;
@@ -31,6 +33,8 @@ static lua_State* g_L = 0;
 static bool g_CreateOk = true;
 static bool g_Created = false;
 static bool g_Cmp = false;
+static bool g_OptedIn = false;
+static std::string g_VendorId;
 static std::string g_InstallationId = "inst-1";
 static std::string g_AdvertisingId = "gaid-1";
 
@@ -44,6 +48,7 @@ struct Sent
 static std::vector<Sent> g_Sent;
 static std::deque<uint32_t> g_Outstanding;
 static std::deque<dmTenjin::Answer> g_Answers;
+static bool g_CutUnsent = false;
 static bool g_TransportOk = true;
 static bool g_TransportUp = false;
 static std::string g_Url;
@@ -81,6 +86,18 @@ void HostLog(const char* level, const char* format, ...)
     g_Logs.push_back(std::string(level) + ": " + buffer);
 }
 
+namespace dmSys
+{
+bool g_HostRenameFails = false;
+}
+
+static bool SetRenameFails(bool fails)
+{
+    bool had = dmSys::g_HostRenameFails;
+    dmSys::g_HostRenameFails = fails;
+    return had;
+}
+
 static void Call(const std::string& text)
 {
     g_Calls.push_back(text);
@@ -113,7 +130,8 @@ bool BridgeSetConsent(Consent consent)
 {
     static const char* NAMES[] = {"out", "in", "cmp"};
     Call(std::string("consent ") + NAMES[consent]);
-    return consent == CONSENT_IN || (consent == CONSENT_CMP && g_Cmp);
+    g_OptedIn = consent == CONSENT_IN || (consent == CONSENT_CMP && g_Cmp);
+    return g_OptedIn;
 }
 
 void BridgeConnect()
@@ -148,7 +166,7 @@ std::string BridgeGetInstallationId()
 
 std::string BridgeGetAdvertisingId()
 {
-    return g_Created ? g_AdvertisingId : std::string();
+    return g_Created && g_OptedIn ? g_AdvertisingId : std::string();
 }
 
 void BridgeGetDeviceInfo(DeviceInfo* info)
@@ -160,6 +178,7 @@ void BridgeGetDeviceInfo(DeviceInfo* info)
     info->app_version = "1.2.3";
     info->locale = "ru-RU";
     info->device_model = "Pixel 8";
+    info->vendor_id = g_VendorId;
 }
 
 bool TransportInit(const std::string& url, const std::string& user_agent)
@@ -189,8 +208,20 @@ bool TransportPoll(Answer* answer)
     return true;
 }
 
-void TransportFinal()
+// Requests without an answer were written to the socket, unless mock.sdk{ cut_unsent = true }: then they never left
+void TransportFinal(std::vector<Answer>* answers)
 {
+    answers->assign(g_Answers.begin(), g_Answers.end());
+
+    for (size_t i = 0; g_CutUnsent && i < g_Outstanding.size(); ++i)
+    {
+        Answer answer;
+        answer.id = g_Outstanding[i];
+        answer.status = 0;
+        answer.sent = false;
+        answers->push_back(answer);
+    }
+
     g_TransportUp = false;
 }
 
@@ -271,6 +302,7 @@ static int Quit(lua_State* L)
 #endif
     g_Launched = false;
     g_Created = false;
+    g_OptedIn = false;
     g_Sent.clear();
     g_Outstanding.clear();
     g_Answers.clear();
@@ -433,7 +465,7 @@ static int Outstanding(lua_State* L)
     return 1;
 }
 
-// mock.sdk{ create_ok, cmp, installation_id, advertising_id, transport_ok }: only the given fields change
+// mock.sdk{ create_ok, cmp, installation_id, advertising_id, transport_ok, cut_unsent, vendor_id }: only the given fields change
 static int Sdk(lua_State* L)
 {
     luaL_checktype(L, 1, LUA_TTABLE);
@@ -452,7 +484,13 @@ static int Sdk(lua_State* L)
     lua_getfield(L, 1, "transport_ok");
     if (!lua_isnil(L, -1))
         g_TransportOk = lua_toboolean(L, -1) != 0;
-    lua_pop(L, 5);
+    lua_getfield(L, 1, "cut_unsent");
+    if (!lua_isnil(L, -1))
+        g_CutUnsent = lua_toboolean(L, -1) != 0;
+    lua_getfield(L, 1, "vendor_id");
+    if (!lua_isnil(L, -1))
+        g_VendorId = luaL_checkstring(L, -1);
+    lua_pop(L, 7);
     return 0;
 }
 
@@ -506,6 +544,70 @@ static int Write(lua_State* L)
     return 0;
 }
 
+// mock.break_storage(fails): the last step of a write, the replace, fails
+static int BreakStorage(lua_State* L)
+{
+    dmSys::g_HostRenameFails = lua_toboolean(L, 1) != 0;
+    return 0;
+}
+
+// mock.crash(): the process is killed. Nothing of the extension runs any more, only the files stay
+static int Crash(lua_State* L)
+{
+    if (!g_Launched)
+        return luaL_error(L, "not launched");
+
+    dmExtension::Params params = Params();
+    bool had = SetRenameFails(true);
+    g_HostExtension.finalize(&params);
+    dmExtension::AppParams app;
+    app.m_ConfigFile = 0;
+    g_HostExtension.app_finalize(&app);
+    SetRenameFails(had);
+    g_Launched = false;
+    g_Created = false;
+    g_OptedIn = false;
+    g_Sent.clear();
+    g_Outstanding.clear();
+    g_Answers.clear();
+    ClearModule(L);
+    return 0;
+}
+
+// mock.parse_answer(data): complete, status, body
+static int Parse(lua_State* L)
+{
+    size_t len;
+    const char* data = luaL_checklstring(L, 1, &len);
+    int status = 0;
+    std::string body;
+    lua_pushboolean(L, dmTenjin::ParseAnswer(std::string(data, len), &status, &body));
+    lua_pushinteger(L, status);
+    lua_pushlstring(L, body.data(), body.size());
+    return 3;
+}
+
+// mock.redact(text, secret, ...)
+static int RedactText(lua_State* L)
+{
+    std::string text = luaL_checkstring(L, 1);
+    std::vector<std::string> secrets;
+
+    for (int i = 2; i <= lua_gettop(L); ++i)
+        secrets.push_back(luaL_checkstring(L, i));
+
+    dmTenjin::Redact(&text, secrets);
+    lua_pushlstring(L, text.data(), text.size());
+    return 1;
+}
+
+// mock.locale(name): setlocale(LC_NUMERIC), false when the system has no such locale
+static int Locale(lua_State* L)
+{
+    lua_pushboolean(L, setlocale(LC_NUMERIC, luaL_checkstring(L, 1)) != 0);
+    return 1;
+}
+
 static int Wall(lua_State* L)
 {
     lua_pushnumber(L, (lua_Number)(g_Wall / 1000000ull));
@@ -530,6 +632,11 @@ static const luaL_Reg MOCK[] = {
     {"file", File},
     {"write", Write},
     {"wall", Wall},
+    {"break_storage", BreakStorage},
+    {"crash", Crash},
+    {"parse_answer", Parse},
+    {"redact", RedactText},
+    {"locale", Locale},
     {0, 0},
 };
 

@@ -5,6 +5,7 @@
 // reached the socket. A request that never left is safe to send again; one that left may already be a row in
 // Tenjin's data (SPEC.md, "S2S queue").
 #include "platform.h"
+#include "s2s.h"
 
 #if defined(TENJIN_SUPPORTED) && !defined(TENJIN_HOST)
 
@@ -82,6 +83,13 @@ static bool IsQuitting()
     return quit;
 }
 
+// Checked on every step, not only when the socket is idle: a server that sends a byte a second must not hold the
+// worker past the limit, nor the app that is closing
+static bool IsOver(uint64_t deadline)
+{
+    return IsQuitting() || dmTime::GetMonotonicTime() > deadline;
+}
+
 static bool IsRetryable(dmSocket::Result result)
 {
     return result == dmSocket::RESULT_WOULDBLOCK || result == dmSocket::RESULT_TRY_AGAIN ||
@@ -97,6 +105,9 @@ static bool SendAll(dmSocket::Socket socket, dmSSLSocket::Socket ssl_socket, con
 
     while (left > 0)
     {
+        if (IsOver(deadline))
+            return false;
+
         int sent = 0;
         dmSocket::Result result = ssl_socket ? dmSSLSocket::Send(ssl_socket, p, left, &sent)
                                              : dmSocket::Send(socket, p, left, &sent);
@@ -109,7 +120,7 @@ static bool SendAll(dmSocket::Socket socket, dmSSLSocket::Socket ssl_socket, con
             continue;
         }
 
-        if (!IsRetryable(result) || IsQuitting() || dmTime::GetMonotonicTime() > deadline)
+        if (!IsRetryable(result))
             return false;
 
         dmTime::Sleep(1000);
@@ -118,44 +129,37 @@ static bool SendAll(dmSocket::Socket socket, dmSSLSocket::Socket ssl_socket, con
     return true;
 }
 
-// Reads until the server closes (Connection: close), MAX_ANSWER bytes or the timeout
+// Reads until the answer is complete, the server closes, MAX_ANSWER bytes or the timeout
 static void ReadAnswer(dmSocket::Socket socket, dmSSLSocket::Socket ssl_socket, Answer* answer)
 {
     uint64_t deadline = dmTime::GetMonotonicTime() + IO_TIMEOUT;
-    char buffer[MAX_ANSWER + 1];
-    int size = 0;
+    char buffer[MAX_ANSWER + 1]; // the TLS socket asks for a byte more than it fills
+    std::string data;
 
-    while (size < MAX_ANSWER)
+    while (data.size() < (size_t)MAX_ANSWER && !IsOver(deadline))
     {
+        int room = MAX_ANSWER - (int)data.size() + 1;
         int received = 0;
-        dmSocket::Result result = ssl_socket
-                                      ? dmSSLSocket::Receive(ssl_socket, buffer + size, MAX_ANSWER - size, &received)
-                                      : dmSocket::Receive(socket, buffer + size, MAX_ANSWER - size, &received);
+        dmSocket::Result result = ssl_socket ? dmSSLSocket::Receive(ssl_socket, buffer, room, &received)
+                                             : dmSocket::Receive(socket, buffer, room - 1, &received);
 
         if (result == dmSocket::RESULT_OK)
         {
-            if (received == 0)
+            if (received <= 0)
                 break;
 
-            size += received;
-            continue;
-        }
+            data.append(buffer, received);
 
-        if (!IsRetryable(result) || IsQuitting() || dmTime::GetMonotonicTime() > deadline)
+            if (ParseAnswer(data, &answer->status, &answer->body))
+                return;
+        }
+        else if (!IsRetryable(result))
+        {
             break;
+        }
     }
 
-    buffer[size] = 0;
-    int major = 0, minor = 0, status = 0;
-
-    if (sscanf(buffer, "HTTP/%d.%d %d", &major, &minor, &status) != 3)
-        return;
-
-    answer->status = status;
-    const char* body = strstr(buffer, "\r\n\r\n");
-
-    if (body)
-        answer->body.assign(body + 4, buffer + size - (body + 4));
+    ParseAnswer(data, &answer->status, &answer->body);
 }
 
 static void Post(const std::string& query, Answer* answer)
@@ -302,8 +306,9 @@ bool TransportPoll(Answer* answer)
     return found;
 }
 
-// A request on its way is cut: the purchase is already saved as unknown
-void TransportFinal()
+// The worker may be waiting for the network: Shutdown closes the sockets under it, also one still connecting or in
+// the TLS handshake, and refuses new ones, so the join takes milliseconds
+void TransportFinal(std::vector<Answer>* answers)
 {
     if (!g_Transport.running)
         return;
@@ -314,7 +319,20 @@ void TransportFinal()
     dmConditionVariable::Broadcast(g_Transport.cond);
     dmMutex::Unlock(g_Transport.mutex);
 
+    dmConnectionPool::Shutdown(g_Transport.pool, dmSocket::SHUTDOWNTYPE_READWRITE);
     dmThread::Join(g_Transport.thread);
+    answers->assign(g_Transport.done.begin(), g_Transport.done.end());
+
+    // The worker never got to these
+    for (size_t i = 0; i < g_Transport.jobs.size(); ++i)
+    {
+        Answer answer;
+        answer.id = g_Transport.jobs[i].id;
+        answer.status = 0;
+        answer.sent = false;
+        answers->push_back(answer);
+    }
+
     dmConnectionPool::Delete(g_Transport.pool);
     dmConditionVariable::Delete(g_Transport.cond);
     dmMutex::Delete(g_Transport.mutex);

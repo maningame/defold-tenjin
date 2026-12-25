@@ -1,6 +1,6 @@
 - name: tenjin
   type: table
-  desc: "Tenjin SDK (maningame/defold-tenjin): installs, sessions, events and purchases. The module exists on Android and iOS only, check it with `if tenjin then`. Calls before tenjin.init wait and go after it. Settings: the [tenjin] section of game.project (sdk_key, app_store, cache_events)."
+  desc: "Tenjin SDK (maningame/defold-tenjin): installs, sessions, events and purchases. The module exists on Android and iOS only, check it with `if tenjin then`. Calls before tenjin.init wait and go after it. Settings: the [tenjin] section of game.project (sdk_key, app_store, cache_events, s2s_retry_unknown)."
   members:
 
   - name: init
@@ -25,7 +25,7 @@
 
   - name: set_consent
     type: function
-    desc: "Changes the consent after init. Before init the consent passed to init wins."
+    desc: "Changes the consent after init; call it again with \"cmp\" when the consent platform closes. Before init the consent passed to init wins. A refusal also stops S2S purchases: new ones are not taken, those taken with consent wait for it to come back, and the advertising id is forgotten."
     parameters:
     - name: consent
       type: boolean|string
@@ -85,7 +85,7 @@
 
   - name: purchase_s2s
     type: function
-    desc: "A purchase that bypasses the store (RuStore Pay, a web shop), sent straight to Tenjin's S2S endpoint. It is written to a file before the call returns and sent from a queue that never sends a purchase twice on its own: Tenjin has no idempotency key, a repeated request doubles the revenue. Watch it with tenjin.set_listener."
+    desc: "A purchase that bypasses the store (RuStore Pay, a web shop), sent straight to Tenjin's S2S endpoint. It is written to a file before the call returns and sent from a queue that by default never sends a purchase twice on its own: Tenjin has no idempotency key, a repeated request doubles the revenue. An id means the purchase is on disk, not that Tenjin has it. Watch it with tenjin.set_listener."
     parameters:
     - name: purchase
       type: table
@@ -93,9 +93,10 @@
     return:
     - name: id
       type: string|nil
-      desc: "Purchase id on this device; nil when the queue is full."
+      desc: "Purchase id on this device; nil when the purchase was not taken: the player refused consent, the file could not be written or read, the queue is full. The call may be repeated."
     - name: error
       type: string|nil
+      desc: "Why it was not taken."
     examples:
     - desc: |-
         ```lua
@@ -104,7 +105,7 @@
 
   - name: set_listener
     type: function
-    desc: "Receives the S2S events: s2s_queued, s2s_restored, s2s_resend, s2s_expired, s2s_postponed, s2s_send, s2s_result, s2s_error (fields in SPEC.md of the repository). Events before the first listener are kept, at most 100."
+    desc: "Receives the S2S events: s2s_queued, s2s_restored, s2s_resend, s2s_expired, s2s_dropped, s2s_postponed, s2s_send, s2s_result, s2s_error (fields in SPEC.md of the repository). Events before the first listener are kept, at most 100."
     parameters:
     - name: listener
       type: function|nil
@@ -125,7 +126,7 @@
 
   - name: get_advertising_id
     type: function
-    desc: "Android: the advertising id (GAID), fetched in the background after init, \"\" until then; this is what Tenjin's test devices page asks for. iOS: \"\"."
+    desc: "Android: the advertising id (GAID), fetched in the background once the player opts in, \"\" until then and after an opt-out; this is what Tenjin's test devices page asks for. iOS: \"\"."
     return:
     - name: id
       type: string
@@ -139,8 +140,9 @@
 
   - name: flush_s2s
     type: function
-    desc: "Tries the S2S queue now and lifts a stop. With force, unknown purchases are sent too, each once per call: only after checking Tenjin's raw data, since one may already be recorded."
+    desc: "Tries the S2S queue now and lifts a stop. With force, the purchases unknown at the moment of the call are sent too, each once: only after checking Tenjin's raw data, since one may already be recorded."
     parameters:
     - name: force
       type: boolean
       optional: true
+      desc: "Anything but a boolean or nil is an error."

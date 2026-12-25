@@ -36,28 +36,38 @@ build() { # build <dir> <Lua headers> [flags]: tenjin_host.so for that Lua
   mkdir -p "$dir"
   g++ $FLAGS -O2 -fPIC -shared -DTENJIN_HOST -I test -I "$headers" "$@" $SOURCES -o "$dir/tenjin_host.so"
 }
-build lua51 /usr/include/lua5.1
-build luajit "$LUAJIT_DIR/src"
-build asan /usr/include/lua5.1 $SANITIZE
-build legacy /usr/include/lua5.1 -DTENJIN_HOST_LEGACY
+# Side by side: each build is one g++ call
+pids=
+build lua51 /usr/include/lua5.1 & pids="$pids $!"
+build luajit "$LUAJIT_DIR/src" & pids="$pids $!"
+build asan /usr/include/lua5.1 $SANITIZE & pids="$pids $!"
+build legacy /usr/include/lua5.1 -DTENJIN_HOST_LEGACY & pids="$pids $!"
+for pid in $pids; do wait "$pid"; done
 
-run() { # run <dir with tenjin_host.so> <interpreter...>
-  local dir=$1
-  shift
-  rm -rf "$WORK/files"
-  mkdir -p "$WORK/files"
-  echo "== $*"
-  LUA_PATH="./?.lua" LUA_CPATH="$WORK/$dir/?.so" "$@" test/host.lua "$WORK/files"
+# One case needs a locale with a decimal comma; systems without it get one built here
+if command -v localedef > /dev/null && [ -f /usr/share/i18n/locales/de_DE ]; then
+  mkdir -p "$WORK/locale"
+  [ -d "$WORK/locale/de_DE.utf8" ] || localedef -i de_DE -f UTF-8 "$WORK/locale/de_DE.utf8"
+  export LOCPATH=$WORK/locale
+fi
+
+run() { # run <name> <dir with tenjin_host.so> <interpreter...>
+  local name=$1 dir=$2
+  shift 2
+  chmod -R u+rwx "$WORK/files-$name" 2> /dev/null || true
+  rm -rf "$WORK/files-$name"
+  mkdir -p "$WORK/files-$name"
+  echo "== $name"
+  LUA_PATH="./?.lua" LUA_CPATH="$WORK/$dir/?.so" "$@" test/host.lua "$WORK/files-$name"
 }
-run lua51 lua5.1
-run luajit "$LUAJIT"
-run luajit "$LUAJIT" -joff
-echo "== Defold 1.14.1 declaration and events"
-run legacy lua5.1
 
-echo "== ASan + UBSan, lua5.1"
+run "Lua 5.1" lua51 lua5.1
+run "LuaJIT" luajit "$LUAJIT"
+run "LuaJIT, JIT off" luajit "$LUAJIT" -joff
+run "Defold 1.14.1 declaration and events" legacy lua5.1
+
 asan=$(g++ -print-file-name=libasan.so)
 ubsan=$(g++ -print-file-name=libubsan.so)
-LD_PRELOAD="$asan $ubsan" ASAN_OPTIONS=detect_leaks=0 run asan lua5.1
+LD_PRELOAD="$asan $ubsan" ASAN_OPTIONS=detect_leaks=0 run "ASan + UBSan" asan lua5.1
 
 echo "all host tests passed"
